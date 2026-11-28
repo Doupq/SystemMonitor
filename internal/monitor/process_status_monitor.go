@@ -13,7 +13,8 @@ import (
 
 // ProcessStatusMonitor 负责管理 Windows 进程状态检测。
 type ProcessStatusMonitor struct {
-	mu sync.Mutex
+	updateMu sync.Mutex
+	mu       sync.Mutex
 
 	statusCache map[processIdentity]*processStatusCache
 
@@ -261,6 +262,16 @@ func (m *ProcessStatusMonitor) cleanupCache(
 func (m *ProcessStatusMonitor) Update(
 	processInfos []model.ProcessInfo,
 ) {
+	m.updateMu.Lock()
+	defer m.updateMu.Unlock()
+
+	// 工作池已经关闭，不再更新进程状态。
+	select {
+	case <-m.stopCh:
+		return
+	default:
+	}
+
 	now := time.Now()
 
 	activeProcesses := make(map[processIdentity]struct{}, len(processInfos))
@@ -387,6 +398,10 @@ func (m *ProcessStatusMonitor) executeTask(task processStatusTask) {
 // Close 停止进程状态监控工作池。
 func (m *ProcessStatusMonitor) Close() {
 	m.closeOnce.Do(func() {
+		// 等待正在执行的 Update() 完成。
+		m.updateMu.Lock()
+		defer m.updateMu.Unlock()
+
 		m.mu.Lock()
 		close(m.stopCh)
 		m.mu.Unlock()
