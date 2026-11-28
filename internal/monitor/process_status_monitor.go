@@ -323,10 +323,42 @@ func (m *ProcessStatusMonitor) executeTask(task processStatusTask) {
 		err    error
 	)
 
+	// 检测前验证 PID 对应的进程是否仍然是原进程。
+	createTime, err := windows.GetProcessCreateTime(task.identity.PID)
+	if err != nil || createTime != task.identity.CreateTime {
+		m.mu.Lock()
+		if cache := m.statusCache[task.identity]; cache != nil {
+			if task.checkSuspended {
+				cache.suspendedChecking = false
+			} else {
+				cache.respondingChecking = false
+			}
+		}
+		m.mu.Unlock()
+		return
+	}
+
 	if task.checkSuspended {
 		status, err = m.checkSuspendedStatus(task.identity.PID)
 	} else {
 		status, err = m.checkRespondingStatus(task.identity.PID)
+	}
+
+	// 检测结束后再次验证 PID 对应的进程身份。
+	currentCreateTime, verifyErr := windows.GetProcessCreateTime(task.identity.PID)
+	if verifyErr != nil || currentCreateTime != task.identity.CreateTime {
+		m.mu.Lock()
+
+		if cache := m.statusCache[task.identity]; cache != nil {
+			if task.checkSuspended {
+				cache.suspendedChecking = false
+			} else {
+				cache.respondingChecking = false
+			}
+		}
+
+		m.mu.Unlock()
+		return
 	}
 
 	m.mu.Lock()

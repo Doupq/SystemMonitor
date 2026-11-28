@@ -55,3 +55,22 @@ func GetProcessInfo() ([]model.ProcessInfo, error) {
 
 	return infos, nil
 }
+
+// GetProcessCreateTime 获取指定 PID 进程的创建时间。
+func GetProcessCreateTime(pid int32) (int64, error) {
+	if pid <= 0 {
+		return 0, fmt.Errorf("无效的进程 PID: %d", pid)
+	}
+
+	p, err := process.NewProcess(pid)
+	if err != nil {
+		return 0, fmt.Errorf("打开 PID 为 %d 的进程失败: %w", pid, err)
+	}
+
+	createTime, err := p.CreateTime()
+	if err != nil {
+		return 0, fmt.Errorf("获取 PID 为 %d 的进程创建时间失败: %w", pid, err)
+	}
+
+	return createTime, nil
+}
