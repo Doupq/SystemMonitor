@@ -295,6 +295,13 @@ func (m *ProcessStatusMonitor) worker() {
 	defer m.workerWG.Done()
 
 	for {
+		// 优先检查工作池是否已经关闭。
+		select {
+		case <-m.stopCh:
+			return
+		default:
+		}
+
 		select {
 		case <-m.stopCh:
 			return
@@ -348,7 +355,9 @@ func (m *ProcessStatusMonitor) executeTask(task processStatusTask) {
 // Close 停止进程状态监控工作池。
 func (m *ProcessStatusMonitor) Close() {
 	m.closeOnce.Do(func() {
+		m.mu.Lock()
 		close(m.stopCh)
+		m.mu.Unlock()
 	})
 
 	// 等待所有 worker 退出。
