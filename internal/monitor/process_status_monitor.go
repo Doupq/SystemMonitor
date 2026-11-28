@@ -3,34 +3,354 @@
 package monitor
 
 import (
+	"fmt"
 	"sync"
 	"time"
 
 	"changeme/internal/model"
+	"changeme/internal/platform/windows"
 )
 
 // ProcessStatusMonitor 负责管理 Windows 进程状态检测。
 type ProcessStatusMonitor struct {
 	mu sync.Mutex
 
-	// 缓存进程状态，避免每次刷新都重新检测。
-	statusCache map[processIdentity]model.ProcessInfo
+	statusCache map[processIdentity]*processStatusCache
 
-	// 上次执行挂起状态检测的时间。
-	lastSuspendedCheck time.Time
-
-	// 上次执行窗口响应检测的时间。
-	lastRespondingCheck time.Time
-
-	// 挂起状态检测周期。
-	suspendedInterval time.Duration
-
-	// 窗口响应检测周期。
+	suspendedInterval  time.Duration
 	respondingInterval time.Duration
+
+	// 状态检测任务队列。
+	taskQueue chan processStatusTask
+
+	// 工作池关闭信号。
+	stopCh chan struct{}
+
+	// 等待工作池中的任务退出。
+	workerWG sync.WaitGroup
+
+	closeOnce sync.Once
 }
 
 // processIdentity 使用 PID 和创建时间唯一标识进程。
 type processIdentity struct {
 	PID        int32
 	CreateTime int64
+}
+
+// processStatusTask 表示一个进程状态检测任务。
+type processStatusTask struct {
+	identity processIdentity
+
+	// true 表示检测挂起状态，false 表示检测 GUI 响应状态。
+	checkSuspended bool
+}
+
+// processStatusCache 保存单个进程的状态检测结果。
+type processStatusCache struct {
+	// 进程是否处于挂起状态。
+	isSuspended *bool
+
+	// GUI 窗口是否正在响应。
+	isResponding *bool
+
+	// 上次执行挂起状态检测的时间。
+	lastSuspendedCheck time.Time
+
+	// 上次执行 GUI 响应检测的时间。
+	lastRespondingCheck time.Time
+
+	// 挂起状态检测是否正在执行。
+	suspendedChecking bool
+
+	// GUI 响应状态检测是否正在执行。
+	respondingChecking bool
+}
+
+// NewProcessStatusMonitor 创建 Windows 进程状态监控器。
+func NewProcessStatusMonitor() *ProcessStatusMonitor {
+	m := &ProcessStatusMonitor{
+		statusCache:        make(map[processIdentity]*processStatusCache),
+		suspendedInterval:  3 * time.Second,
+		respondingInterval: 5 * time.Second,
+		taskQueue:          make(chan processStatusTask, 128),
+		stopCh:             make(chan struct{}),
+	}
+
+	// 创建 4 个固定 worker。
+	const workerCount = 4
+
+	m.workerWG.Add(workerCount)
+
+	for i := 0; i < workerCount; i++ {
+		go m.worker()
+	}
+
+	return m
+}
+
+// checkSuspendedStatus 检测单个进程是否处于挂起状态。
+func (m *ProcessStatusMonitor) checkSuspendedStatus(
+	pid int32,
+) (*bool, error) {
+	if pid <= 0 {
+		return nil, fmt.Errorf("无效的进程 PID: %d", pid)
+	}
+
+	return windows.GetProcessSuspendedStatus(uint32(pid))
+}
+
+// checkRespondingStatus 检测单个进程的 GUI 窗口是否响应。
+func (m *ProcessStatusMonitor) checkRespondingStatus(
+	pid int32,
+) (*bool, error) {
+	if pid <= 0 {
+		return nil, fmt.Errorf("无效的进程 PID: %d", pid)
+	}
+
+	return windows.GetProcessRespondingStatus(uint32(pid))
+}
+
+// getOrCreateCache 获取进程状态缓存，不存在时创建。
+func (m *ProcessStatusMonitor) getOrCreateCache(
+	identity processIdentity,
+) *processStatusCache {
+	cache, exists := m.statusCache[identity]
+	if exists {
+		return cache
+	}
+
+	cache = &processStatusCache{}
+	m.statusCache[identity] = cache
+
+	return cache
+}
+
+// cloneBool 复制 bool 指针，避免缓存与外部共享指针。
+func cloneBool(value *bool) *bool {
+	if value == nil {
+		return nil
+	}
+
+	result := *value
+	return &result
+}
+
+// GetProcessStatus 获取指定进程的缓存状态。
+func (m *ProcessStatusMonitor) GetProcessStatus(
+	pid int32,
+	createTime int64,
+) (*bool, *bool) {
+	identity := processIdentity{
+		PID:        pid,
+		CreateTime: createTime,
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	cache, exists := m.statusCache[identity]
+	if !exists {
+		return nil, nil
+	}
+
+	return cloneBool(cache.isSuspended), cloneBool(cache.isResponding)
+}
+
+// updateSuspendedStatus 提交进程挂起状态检测任务。
+func (m *ProcessStatusMonitor) updateSuspendedStatus(
+	identity processIdentity,
+	now time.Time,
+) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	// 工作池已关闭，不再提交任务。
+	select {
+	case <-m.stopCh:
+		return
+	default:
+	}
+
+	cache := m.getOrCreateCache(identity)
+
+	// 已有检测任务正在执行，不重复提交。
+	if cache.suspendedChecking {
+		return
+	}
+
+	// 尚未到达检测周期。
+	if !cache.lastSuspendedCheck.IsZero() &&
+		now.Sub(cache.lastSuspendedCheck) < m.suspendedInterval {
+		return
+	}
+
+	cache.suspendedChecking = true
+
+	// 非阻塞提交，队列已满则等待下一轮重试。
+	select {
+	case m.taskQueue <- processStatusTask{
+		identity:       identity,
+		checkSuspended: true,
+	}:
+		cache.lastSuspendedCheck = now
+
+	default:
+		cache.suspendedChecking = false
+	}
+}
+
+// updateRespondingStatus 提交 GUI 窗口响应状态检测任务。
+func (m *ProcessStatusMonitor) updateRespondingStatus(
+	identity processIdentity,
+	now time.Time,
+) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	// 工作池已关闭，不再提交任务。
+	select {
+	case <-m.stopCh:
+		return
+	default:
+	}
+
+	cache := m.getOrCreateCache(identity)
+
+	// 已有检测任务正在执行，不重复提交。
+	if cache.respondingChecking {
+		return
+	}
+
+	// 尚未到达检测周期。
+	if !cache.lastRespondingCheck.IsZero() &&
+		now.Sub(cache.lastRespondingCheck) < m.respondingInterval {
+		return
+	}
+
+	cache.respondingChecking = true
+
+	// 非阻塞提交，队列已满则等待下一轮重试。
+	select {
+	case m.taskQueue <- processStatusTask{
+		identity:       identity,
+		checkSuspended: false,
+	}:
+		cache.lastRespondingCheck = now
+
+	default:
+		cache.respondingChecking = false
+	}
+}
+
+// cleanupCache 清理已经退出的进程缓存。
+func (m *ProcessStatusMonitor) cleanupCache(
+	activeProcesses map[processIdentity]struct{},
+) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	for identity := range m.statusCache {
+		if _, exists := activeProcesses[identity]; !exists {
+			delete(m.statusCache, identity)
+		}
+	}
+}
+
+// Update 更新进程列表中的挂起状态和 GUI 响应状态。
+func (m *ProcessStatusMonitor) Update(
+	processInfos []model.ProcessInfo,
+) {
+	now := time.Now()
+
+	activeProcesses := make(map[processIdentity]struct{}, len(processInfos))
+
+	for i := range processInfos {
+		processInfo := &processInfos[i]
+
+		identity := processIdentity{
+			PID:        processInfo.PID,
+			CreateTime: processInfo.CreateTime,
+		}
+
+		activeProcesses[identity] = struct{}{}
+
+		// 更新挂起状态。
+		m.updateSuspendedStatus(identity, now)
+
+		// 更新 GUI 窗口响应状态。
+		m.updateRespondingStatus(identity, now)
+
+		// 将缓存状态写入当前进程信息。
+		processInfo.IsSuspended, processInfo.IsResponding =
+			m.GetProcessStatus(identity.PID, identity.CreateTime)
+	}
+
+	// 清理已经退出的进程缓存。
+	m.cleanupCache(activeProcesses)
+}
+
+// worker 执行进程状态检测任务。
+func (m *ProcessStatusMonitor) worker() {
+	defer m.workerWG.Done()
+
+	for {
+		select {
+		case <-m.stopCh:
+			return
+
+		case task, ok := <-m.taskQueue:
+			if !ok {
+				return
+			}
+
+			m.executeTask(task)
+		}
+	}
+}
+
+// executeTask 执行单个进程状态检测任务。
+func (m *ProcessStatusMonitor) executeTask(task processStatusTask) {
+	var (
+		status *bool
+		err    error
+	)
+
+	if task.checkSuspended {
+		status, err = m.checkSuspendedStatus(task.identity.PID)
+	} else {
+		status, err = m.checkRespondingStatus(task.identity.PID)
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	cache := m.statusCache[task.identity]
+	if cache == nil {
+		return
+	}
+
+	if task.checkSuspended {
+		cache.suspendedChecking = false
+
+		if err == nil {
+			cache.isSuspended = cloneBool(status)
+		}
+	} else {
+		cache.respondingChecking = false
+
+		if err == nil {
+			cache.isResponding = cloneBool(status)
+		}
+	}
+}
+
+// Close 停止进程状态监控工作池。
+func (m *ProcessStatusMonitor) Close() {
+	m.closeOnce.Do(func() {
+		close(m.stopCh)
+	})
+
+	// 等待所有 worker 退出。
+	m.workerWG.Wait()
 }
