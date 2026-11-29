@@ -3,6 +3,7 @@
 package monitor
 
 import (
+	"sync"
 	"testing"
 	"time"
 
@@ -32,7 +33,6 @@ func TestProcessStatusMonitorUpdateRotation(t *testing.T) {
 		m.Update(processInfos)
 
 		for _, expectedPID := range expectedOrder {
-			// 每个进程应该依次提交挂起状态和响应状态任务。
 			for _, checkSuspended := range []bool{true, false} {
 				select {
 				case task := <-m.taskQueue:
@@ -63,7 +63,6 @@ func TestProcessStatusMonitorUpdateRotation(t *testing.T) {
 			t.Fatalf("第 %d 轮结束后仍有 %d 个未处理任务", round+1, len(m.taskQueue))
 		}
 
-		// 清空缓存，使下一轮可以重新提交检测任务。
 		m.statusCache = make(map[processIdentity]*processStatusCache)
 	}
 }
@@ -76,7 +75,6 @@ func TestProcessStatusMonitorUpdateRotationReset(t *testing.T) {
 		nextProcessIndex: 2,
 	}
 
-	// 空进程列表应该将轮转索引重置为 0。
 	m.Update(nil)
 
 	if m.nextProcessIndex != 0 {
@@ -90,7 +88,6 @@ func TestProcessStatusMonitorUpdateRotationReset(t *testing.T) {
 
 	m.Update(processInfos)
 
-	// 重置后应该从第一个进程开始提交任务。
 	for _, expectedPID := range []int32{101, 101, 202, 202} {
 		select {
 		case task := <-m.taskQueue:
@@ -123,7 +120,6 @@ func TestProcessStatusMonitorQueueFull(t *testing.T) {
 		stopCh:      make(chan struct{}),
 	}
 
-	// 预先填满任务队列。
 	m.taskQueue <- processStatusTask{
 		identity: processIdentity{PID: 901},
 	}
@@ -135,7 +131,6 @@ func TestProcessStatusMonitorQueueFull(t *testing.T) {
 		{PID: identity.PID, CreateTime: identity.CreateTime},
 	}
 
-	// 队列满载时，Update 不应该阻塞。
 	done := make(chan struct{})
 	go func() {
 		m.Update(processInfos)
@@ -148,7 +143,6 @@ func TestProcessStatusMonitorQueueFull(t *testing.T) {
 		t.Fatal("任务队列满载时，Update 发生阻塞")
 	}
 
-	// 队列应该仍然只有原来的两个任务。
 	if len(m.taskQueue) != 2 {
 		t.Fatalf("队列长度错误：期望 2，实际 %d", len(m.taskQueue))
 	}
@@ -158,7 +152,6 @@ func TestProcessStatusMonitorQueueFull(t *testing.T) {
 		t.Fatal("进程状态缓存未创建")
 	}
 
-	// 提交失败后，两个检测标志都应该恢复为 false。
 	if cache.suspendedChecking {
 		t.Fatal("挂起检测提交失败后，suspendedChecking 应恢复为 false")
 	}
@@ -175,11 +168,9 @@ func TestProcessStatusMonitorQueueFull(t *testing.T) {
 		t.Fatal("响应检测提交失败后，不应该更新时间")
 	}
 
-	// 清空原有任务队列。
 	<-m.taskQueue
 	<-m.taskQueue
 
-	// 再次更新，此时应该能够成功提交两个检测任务。
 	m.Update(processInfos)
 
 	if len(m.taskQueue) != 2 {
@@ -210,13 +201,9 @@ func TestProcessStatusMonitorCloseIdempotent(t *testing.T) {
 		stopCh:      make(chan struct{}),
 	}
 
-	// 第一次关闭。
+	m.Close()
 	m.Close()
 
-	// 第二次关闭不应该 panic 或阻塞。
-	m.Close()
-
-	// 关闭后调用 Update，不应该提交新的检测任务。
 	processInfos := []model.ProcessInfo{
 		{PID: 101, CreateTime: 1001},
 	}
@@ -231,7 +218,6 @@ func TestProcessStatusMonitorCloseIdempotent(t *testing.T) {
 		t.Fatalf("关闭后不应该创建进程缓存，实际缓存数量为 %d", len(m.statusCache))
 	}
 
-	// 确认停止信号已经关闭。
 	select {
 	case <-m.stopCh:
 	default:
@@ -250,7 +236,6 @@ func TestProcessStatusMonitorCloseWaitsForUpdate(t *testing.T) {
 		{PID: 101, CreateTime: 1001},
 	}
 
-	// 持有 mu，使 Update 在状态更新阶段阻塞。
 	m.mu.Lock()
 
 	updateDone := make(chan struct{})
@@ -259,7 +244,6 @@ func TestProcessStatusMonitorCloseWaitsForUpdate(t *testing.T) {
 		close(updateDone)
 	}()
 
-	// 等待 Update 获取 updateMu。
 	deadline := time.After(time.Second)
 	for {
 		if !m.updateMu.TryLock() {
@@ -282,7 +266,6 @@ func TestProcessStatusMonitorCloseWaitsForUpdate(t *testing.T) {
 		close(closeDone)
 	}()
 
-	// Close 不应该在 Update 完成前返回。
 	select {
 	case <-closeDone:
 		m.mu.Unlock()
@@ -290,7 +273,6 @@ func TestProcessStatusMonitorCloseWaitsForUpdate(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 
-	// 释放 mu，让 Update 继续执行。
 	m.mu.Unlock()
 
 	select {
@@ -326,10 +308,8 @@ func TestProcessStatusMonitorCloseWaitsForWorkers(t *testing.T) {
 		}()
 	}
 
-	// 关闭监控器，并等待所有 Worker 退出。
 	m.Close()
 
-	// 验证两个 Worker 都已经退出。
 	for i := 0; i < workerCount; i++ {
 		select {
 		case <-workerExited:
@@ -338,6 +318,243 @@ func TestProcessStatusMonitorCloseWaitsForWorkers(t *testing.T) {
 		}
 	}
 
-	// 再次关闭，验证重复关闭仍然安全。
 	m.Close()
+}
+
+func TestProcessStatusMonitorExecuteTaskIgnoresStaleCache(t *testing.T) {
+	identity := processIdentity{
+		PID:        101,
+		CreateTime: 1001,
+	}
+
+	oldSuspended := true
+	oldResponding := false
+
+	oldCache := &processStatusCache{
+		isSuspended:       &oldSuspended,
+		isResponding:      &oldResponding,
+		suspendedChecking: true,
+	}
+
+	newSuspended := false
+	newResponding := true
+
+	newCache := &processStatusCache{
+		isSuspended:        &newSuspended,
+		isResponding:       &newResponding,
+		suspendedChecking:  true,
+		respondingChecking: true,
+	}
+
+	m := &ProcessStatusMonitor{
+		statusCache: map[processIdentity]*processStatusCache{
+			identity: newCache,
+		},
+		taskQueue: make(chan processStatusTask, 4),
+		stopCh:    make(chan struct{}),
+	}
+
+	task := processStatusTask{
+		identity:       identity,
+		cache:          oldCache,
+		checkSuspended: true,
+	}
+
+	m.executeTask(task)
+
+	if newCache.isSuspended == nil || *newCache.isSuspended != newSuspended {
+		t.Fatal("旧任务不应该修改新缓存的挂起状态")
+	}
+
+	if newCache.isResponding == nil || *newCache.isResponding != newResponding {
+		t.Fatal("旧任务不应该修改新缓存的响应状态")
+	}
+
+	if !newCache.suspendedChecking {
+		t.Fatal("旧任务不应该清除新缓存的挂起检测标志")
+	}
+
+	if !newCache.respondingChecking {
+		t.Fatal("旧任务不应该清除新缓存的响应检测标志")
+	}
+
+	if oldCache.isSuspended == nil || *oldCache.isSuspended != oldSuspended {
+		t.Fatal("旧任务不应该修改原缓存的挂起状态")
+	}
+
+	if oldCache.isResponding == nil || *oldCache.isResponding != oldResponding {
+		t.Fatal("旧任务不应该修改原缓存的响应状态")
+	}
+}
+
+func TestProcessStatusMonitorExecuteTaskIgnoresCacheReplacedDuringCheck(t *testing.T) {
+	identity := processIdentity{
+		PID:        101,
+		CreateTime: 1001,
+	}
+
+	oldSuspended := true
+	oldResponding := false
+
+	oldCache := &processStatusCache{
+		isSuspended:       &oldSuspended,
+		isResponding:      &oldResponding,
+		suspendedChecking: true,
+	}
+
+	newSuspended := false
+	newResponding := true
+
+	newCache := &processStatusCache{
+		isSuspended:        &newSuspended,
+		isResponding:       &newResponding,
+		suspendedChecking:  true,
+		respondingChecking: true,
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan struct{})
+
+	var releaseOnce sync.Once
+	releaseCheck := func() {
+		releaseOnce.Do(func() {
+			close(release)
+		})
+	}
+	defer releaseCheck()
+
+	m := &ProcessStatusMonitor{
+		statusCache: map[processIdentity]*processStatusCache{
+			identity: oldCache,
+		},
+		taskQueue: make(chan processStatusTask, 4),
+		stopCh:    make(chan struct{}),
+
+		getProcessCreateTimeFn: func(pid int32) (int64, error) {
+			return identity.CreateTime, nil
+		},
+		checkSuspendedStatusFn: func(pid int32) (*bool, error) {
+			close(entered)
+			<-release
+
+			result := false
+			return &result, nil
+		},
+	}
+
+	task := processStatusTask{
+		identity:       identity,
+		cache:          oldCache,
+		checkSuspended: true,
+	}
+
+	go func() {
+		m.executeTask(task)
+		close(done)
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("等待检测函数启动超时")
+	}
+
+	m.mu.Lock()
+	m.statusCache[identity] = newCache
+	m.mu.Unlock()
+
+	releaseCheck()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("等待旧任务执行结束超时")
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if newCache.isSuspended == nil || *newCache.isSuspended != newSuspended {
+		t.Fatal("旧任务不应该修改新缓存的挂起状态")
+	}
+
+	if newCache.isResponding == nil || *newCache.isResponding != newResponding {
+		t.Fatal("旧任务不应该修改新缓存的响应状态")
+	}
+
+	if !newCache.suspendedChecking {
+		t.Fatal("旧任务不应该清除新缓存的挂起检测标志")
+	}
+
+	if !newCache.respondingChecking {
+		t.Fatal("旧任务不应该清除新缓存的响应检测标志")
+	}
+
+	if oldCache.isSuspended == nil || *oldCache.isSuspended != oldSuspended {
+		t.Fatal("旧任务不应该修改原缓存的挂起状态")
+	}
+
+	if oldCache.isResponding == nil || *oldCache.isResponding != oldResponding {
+		t.Fatal("旧任务不应该修改原缓存的响应状态")
+	}
+}
+
+func TestProcessStatusMonitorExecuteTaskDoesNotClearNewCacheOnIdentityMismatch(t *testing.T) {
+	identity := processIdentity{
+		PID:        101,
+		CreateTime: 1001,
+	}
+
+	oldCache := &processStatusCache{
+		suspendedChecking: true,
+	}
+
+	newCache := &processStatusCache{
+		suspendedChecking:  true,
+		respondingChecking: true,
+	}
+
+	m := &ProcessStatusMonitor{
+		statusCache: map[processIdentity]*processStatusCache{
+			identity: oldCache,
+		},
+		taskQueue: make(chan processStatusTask, 4),
+		stopCh:    make(chan struct{}),
+	}
+
+	m.getProcessCreateTimeFn = func(pid int32) (int64, error) {
+		m.mu.Lock()
+		m.statusCache[identity] = newCache
+		m.mu.Unlock()
+
+		return identity.CreateTime + 1, nil
+	}
+
+	task := processStatusTask{
+		identity:       identity,
+		cache:          oldCache,
+		checkSuspended: true,
+	}
+
+	m.executeTask(task)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.statusCache[identity] != newCache {
+		t.Fatal("缓存不应该被旧任务替换")
+	}
+
+	if !newCache.suspendedChecking {
+		t.Fatal("旧任务不应该清除新缓存的挂起检测标志")
+	}
+
+	if !newCache.respondingChecking {
+		t.Fatal("旧任务不应该清除新缓存的响应检测标志")
+	}
+
+	if !oldCache.suspendedChecking {
+		t.Fatal("旧任务不应该修改旧缓存的检测标志")
+	}
 }

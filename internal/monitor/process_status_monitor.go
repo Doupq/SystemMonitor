@@ -22,6 +22,11 @@ type ProcessStatusMonitor struct {
 	suspendedInterval  time.Duration
 	respondingInterval time.Duration
 
+	// 以下函数用于注入检测依赖，便于进行并发测试。
+	getProcessCreateTimeFn  func(int32) (int64, error)
+	checkSuspendedStatusFn  func(int32) (*bool, error)
+	checkRespondingStatusFn func(int32) (*bool, error)
+
 	// 状态检测任务队列。
 	taskQueue chan processStatusTask
 
@@ -43,6 +48,7 @@ type processIdentity struct {
 // processStatusTask 表示一个进程状态检测任务。
 type processStatusTask struct {
 	identity processIdentity
+	cache    *processStatusCache
 
 	// true 表示检测挂起状态，false 表示检测 GUI 响应状态。
 	checkSuspended bool
@@ -77,7 +83,12 @@ func NewProcessStatusMonitor() *ProcessStatusMonitor {
 		respondingInterval: 5 * time.Second,
 		taskQueue:          make(chan processStatusTask, 128),
 		stopCh:             make(chan struct{}),
+
+		getProcessCreateTimeFn: windows.GetProcessCreateTime,
 	}
+
+	m.checkSuspendedStatusFn = m.checkSuspendedStatus
+	m.checkRespondingStatusFn = m.checkRespondingStatus
 
 	// 创建 4 个固定 worker。
 	const workerCount = 4
@@ -193,6 +204,7 @@ func (m *ProcessStatusMonitor) updateSuspendedStatus(
 	select {
 	case m.taskQueue <- processStatusTask{
 		identity:       identity,
+		cache:          cache,
 		checkSuspended: true,
 	}:
 		cache.lastSuspendedCheck = now
@@ -236,6 +248,7 @@ func (m *ProcessStatusMonitor) updateRespondingStatus(
 	select {
 	case m.taskQueue <- processStatusTask{
 		identity:       identity,
+		cache:          cache,
 		checkSuspended: false,
 	}:
 		cache.lastRespondingCheck = now
@@ -343,16 +356,25 @@ func (m *ProcessStatusMonitor) worker() {
 
 // executeTask 执行单个进程状态检测任务。
 func (m *ProcessStatusMonitor) executeTask(task processStatusTask) {
+	// 确认任务对应的缓存实例仍然有效。
+	m.mu.Lock()
+	currentCache := m.statusCache[task.identity]
+	if currentCache == nil || currentCache != task.cache {
+		m.mu.Unlock()
+		return
+	}
+	m.mu.Unlock()
+
 	var (
 		status *bool
 		err    error
 	)
 
 	// 检测前验证 PID 对应的进程是否仍然是原进程。
-	createTime, err := windows.GetProcessCreateTime(task.identity.PID)
+	createTime, err := m.getProcessCreateTimeFn(task.identity.PID)
 	if err != nil || createTime != task.identity.CreateTime {
 		m.mu.Lock()
-		if cache := m.statusCache[task.identity]; cache != nil {
+		if cache := m.statusCache[task.identity]; cache != nil && cache == task.cache {
 			if task.checkSuspended {
 				cache.suspendedChecking = false
 			} else {
@@ -364,17 +386,17 @@ func (m *ProcessStatusMonitor) executeTask(task processStatusTask) {
 	}
 
 	if task.checkSuspended {
-		status, err = m.checkSuspendedStatus(task.identity.PID)
+		status, err = m.checkSuspendedStatusFn(task.identity.PID)
 	} else {
-		status, err = m.checkRespondingStatus(task.identity.PID)
+		status, err = m.checkRespondingStatusFn(task.identity.PID)
 	}
 
 	// 检测结束后再次验证 PID 对应的进程身份。
-	currentCreateTime, verifyErr := windows.GetProcessCreateTime(task.identity.PID)
+	currentCreateTime, verifyErr := m.getProcessCreateTimeFn(task.identity.PID)
 	if verifyErr != nil || currentCreateTime != task.identity.CreateTime {
 		m.mu.Lock()
 
-		if cache := m.statusCache[task.identity]; cache != nil {
+		if cache := m.statusCache[task.identity]; cache != nil && cache == task.cache {
 			if task.checkSuspended {
 				cache.suspendedChecking = false
 			} else {
@@ -390,7 +412,7 @@ func (m *ProcessStatusMonitor) executeTask(task processStatusTask) {
 	defer m.mu.Unlock()
 
 	cache := m.statusCache[task.identity]
-	if cache == nil {
+	if cache == nil || cache != task.cache {
 		return
 	}
 
