@@ -202,3 +202,142 @@ func TestProcessStatusMonitorQueueFull(t *testing.T) {
 		t.Fatal("重新提交后，应该更新响应检测时间")
 	}
 }
+
+func TestProcessStatusMonitorCloseIdempotent(t *testing.T) {
+	m := &ProcessStatusMonitor{
+		statusCache: make(map[processIdentity]*processStatusCache),
+		taskQueue:   make(chan processStatusTask, 4),
+		stopCh:      make(chan struct{}),
+	}
+
+	// 第一次关闭。
+	m.Close()
+
+	// 第二次关闭不应该 panic 或阻塞。
+	m.Close()
+
+	// 关闭后调用 Update，不应该提交新的检测任务。
+	processInfos := []model.ProcessInfo{
+		{PID: 101, CreateTime: 1001},
+	}
+
+	m.Update(processInfos)
+
+	if len(m.taskQueue) != 0 {
+		t.Fatalf("关闭后不应该提交任务，实际队列长度为 %d", len(m.taskQueue))
+	}
+
+	if len(m.statusCache) != 0 {
+		t.Fatalf("关闭后不应该创建进程缓存，实际缓存数量为 %d", len(m.statusCache))
+	}
+
+	// 确认停止信号已经关闭。
+	select {
+	case <-m.stopCh:
+	default:
+		t.Fatal("Close 执行后，stopCh 应该已经关闭")
+	}
+}
+
+func TestProcessStatusMonitorCloseWaitsForUpdate(t *testing.T) {
+	m := &ProcessStatusMonitor{
+		statusCache: make(map[processIdentity]*processStatusCache),
+		taskQueue:   make(chan processStatusTask, 4),
+		stopCh:      make(chan struct{}),
+	}
+
+	processInfos := []model.ProcessInfo{
+		{PID: 101, CreateTime: 1001},
+	}
+
+	// 持有 mu，使 Update 在状态更新阶段阻塞。
+	m.mu.Lock()
+
+	updateDone := make(chan struct{})
+	go func() {
+		m.Update(processInfos)
+		close(updateDone)
+	}()
+
+	// 等待 Update 获取 updateMu。
+	deadline := time.After(time.Second)
+	for {
+		if !m.updateMu.TryLock() {
+			break
+		}
+		m.updateMu.Unlock()
+
+		select {
+		case <-deadline:
+			m.mu.Unlock()
+			t.Fatal("等待 Update 获取 updateMu 超时")
+		default:
+			time.Sleep(time.Millisecond)
+		}
+	}
+
+	closeDone := make(chan struct{})
+	go func() {
+		m.Close()
+		close(closeDone)
+	}()
+
+	// Close 不应该在 Update 完成前返回。
+	select {
+	case <-closeDone:
+		m.mu.Unlock()
+		t.Fatal("Update 尚未完成，Close 不应该提前返回")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// 释放 mu，让 Update 继续执行。
+	m.mu.Unlock()
+
+	select {
+	case <-updateDone:
+	case <-time.After(time.Second):
+		t.Fatal("Update 未能正常完成")
+	}
+
+	select {
+	case <-closeDone:
+	case <-time.After(time.Second):
+		t.Fatal("Update 完成后，Close 未能正常返回")
+	}
+}
+
+func TestProcessStatusMonitorCloseWaitsForWorkers(t *testing.T) {
+	m := &ProcessStatusMonitor{
+		statusCache: make(map[processIdentity]*processStatusCache),
+		taskQueue:   make(chan processStatusTask, 4),
+		stopCh:      make(chan struct{}),
+	}
+
+	const workerCount = 2
+
+	workerExited := make(chan struct{}, workerCount)
+
+	for i := 0; i < workerCount; i++ {
+		m.workerWG.Add(1)
+
+		go func() {
+			m.worker()
+			workerExited <- struct{}{}
+		}()
+	}
+
+	// 关闭监控器，并等待所有 Worker 退出。
+	m.Close()
+
+	// 验证两个 Worker 都已经退出。
+	for i := 0; i < workerCount; i++ {
+		select {
+		case <-workerExited:
+		case <-time.After(time.Second):
+			t.Fatalf("等待第 %d 个 Worker 退出超时", i+1)
+		}
+	}
+
+	// 再次关闭，验证重复关闭仍然安全。
+	m.Close()
+}
