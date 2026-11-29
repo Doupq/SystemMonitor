@@ -13,8 +13,9 @@ import (
 
 // ProcessStatusMonitor 负责管理 Windows 进程状态检测。
 type ProcessStatusMonitor struct {
-	updateMu sync.Mutex
-	mu       sync.Mutex
+	updateMu         sync.Mutex
+	mu               sync.Mutex
+	nextProcessIndex int
 
 	statusCache map[processIdentity]*processStatusCache
 
@@ -276,7 +277,17 @@ func (m *ProcessStatusMonitor) Update(
 
 	activeProcesses := make(map[processIdentity]struct{}, len(processInfos))
 
-	for i := range processInfos {
+	processCount := len(processInfos)
+	if processCount == 0 {
+		m.nextProcessIndex = 0
+		m.cleanupCache(activeProcesses)
+		return
+	}
+
+	startIndex := m.nextProcessIndex % processCount
+
+	for offset := 0; offset < processCount; offset++ {
+		i := (startIndex + offset) % processCount
 		processInfo := &processInfos[i]
 
 		identity := processIdentity{
@@ -296,6 +307,9 @@ func (m *ProcessStatusMonitor) Update(
 		processInfo.IsSuspended, processInfo.IsResponding =
 			m.GetProcessStatus(identity.PID, identity.CreateTime)
 	}
+
+	// 下一轮从不同位置开始，避免固定顺序造成任务饥饿。
+	m.nextProcessIndex = (startIndex + 1) % processCount
 
 	// 清理已经退出的进程缓存。
 	m.cleanupCache(activeProcesses)
