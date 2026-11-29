@@ -48,50 +48,51 @@ type windowEnumData struct {
 }
 
 // enumWindowsCallback 处理枚举到的顶层窗口。
-func enumWindowsCallback(hwnd uintptr, lParam uintptr) uintptr {
-	data := (*windowEnumData)(unsafe.Pointer(lParam))
-	window := windows.HWND(hwnd)
+func makeEnumWindowsCallback(data *windowEnumData) func(uintptr, uintptr) uintptr {
+	return func(hwnd uintptr, _ uintptr) uintptr {
+		window := windows.HWND(hwnd)
 
-	// 只检测可见窗口。
-	if !windows.IsWindowVisible(window) {
-		return 1
-	}
-
-	// 获取窗口所属进程 PID。
-	var windowPID uint32
-	_, err := windows.GetWindowThreadProcessId(window, &windowPID)
-	if err != nil {
-		if data.detectionErr == nil {
-			data.detectionErr = fmt.Errorf(
-				"获取窗口进程 PID 失败: %w", err,
-			)
+		// 只检测可见窗口。
+		if !windows.IsWindowVisible(window) {
+			return 1
 		}
-		return 1
-	}
 
-	// 跳过不属于目标进程的窗口。
-	if windowPID != data.pid {
-		return 1
-	}
-
-	data.foundWindow = true
-
-	// 检测窗口是否响应。
-	responding, err := isWindowResponding(window)
-	if err != nil {
-		if data.detectionErr == nil {
-			data.detectionErr = fmt.Errorf(
-				"检测窗口响应状态失败: %w", err,
-			)
+		// 获取窗口所属进程 PID。
+		var windowPID uint32
+		_, err := windows.GetWindowThreadProcessId(window, &windowPID)
+		if err != nil {
+			if data.detectionErr == nil {
+				data.detectionErr = fmt.Errorf(
+					"获取窗口进程 PID 失败: %w", err,
+				)
+			}
+			return 1
 		}
+
+		// 跳过不属于目标进程的窗口。
+		if windowPID != data.pid {
+			return 1
+		}
+
+		data.foundWindow = true
+
+		// 检测窗口是否响应。
+		responding, err := isWindowResponding(window)
+		if err != nil {
+			if data.detectionErr == nil {
+				data.detectionErr = fmt.Errorf(
+					"检测窗口响应状态失败: %w", err,
+				)
+			}
+			return 1
+		}
+
+		if responding {
+			data.responding = true
+		}
+
 		return 1
 	}
-
-	if responding {
-		data.responding = true
-	}
-
-	return 1
 }
 
 // getThreadSuspendCount 获取指定线程的挂起计数。
@@ -319,9 +320,11 @@ func GetProcessRespondingStatus(pid uint32) (*bool, error) {
 	}
 
 	// 枚举系统中的顶层窗口。
+	callback := makeEnumWindowsCallback(&data)
+
 	err := windows.EnumWindows(
-		windows.NewCallback(enumWindowsCallback),
-		unsafe.Pointer(&data),
+		windows.NewCallback(callback),
+		nil,
 	)
 
 	// 确保回调使用的数据在枚举结束前保持有效。

@@ -3,6 +3,7 @@
 package monitor
 
 import (
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -556,5 +557,332 @@ func TestProcessStatusMonitorExecuteTaskDoesNotClearNewCacheOnIdentityMismatch(t
 
 	if !oldCache.suspendedChecking {
 		t.Fatal("旧任务不应该修改旧缓存的检测标志")
+	}
+}
+
+func TestProcessStatusMonitorWorkerClearsCheckingAfterPanic(t *testing.T) {
+	identity := processIdentity{
+		PID:        101,
+		CreateTime: 1001,
+	}
+
+	cache := &processStatusCache{
+		suspendedChecking:  true,
+		respondingChecking: true,
+	}
+
+	panicStarted := make(chan struct{})
+
+	m := &ProcessStatusMonitor{
+		statusCache: map[processIdentity]*processStatusCache{
+			identity: cache,
+		},
+		taskQueue: make(chan processStatusTask, 4),
+		stopCh:    make(chan struct{}),
+
+		getProcessCreateTimeFn: func(pid int32) (int64, error) {
+			return identity.CreateTime, nil
+		},
+
+		checkSuspendedStatusFn: func(pid int32) (*bool, error) {
+			close(panicStarted)
+			panic("模拟挂起状态检测 panic")
+		},
+	}
+
+	m.workerWG.Add(1)
+	go m.worker()
+	defer m.Close()
+
+	m.taskQueue <- processStatusTask{
+		identity:       identity,
+		cache:          cache,
+		checkSuspended: true,
+	}
+
+	select {
+	case <-panicStarted:
+	case <-time.After(time.Second):
+		t.Fatal("等待检测函数触发 panic 超时")
+	}
+
+	// 等待 Worker 捕获 panic 并清除检测标志。
+	deadline := time.Now().Add(time.Second)
+
+	for {
+		m.mu.Lock()
+		suspendedChecking := cache.suspendedChecking
+		respondingChecking := cache.respondingChecking
+		m.mu.Unlock()
+
+		if !suspendedChecking {
+			if !respondingChecking {
+				t.Fatal("panic 不应该清除响应检测标志")
+			}
+			break
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatal("panic 后 suspendedChecking 未恢复为 false")
+		}
+
+		time.Sleep(time.Millisecond)
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if cache.isSuspended != nil {
+		t.Fatal("检测发生 panic 时，不应该更新挂起状态")
+	}
+
+	if cache.isResponding != nil {
+		t.Fatal("检测发生 panic 时，不应该更新响应状态")
+	}
+}
+
+func TestProcessStatusMonitorWorkerContinuesAfterPanic(t *testing.T) {
+	firstIdentity := processIdentity{
+		PID:        101,
+		CreateTime: 1001,
+	}
+
+	secondIdentity := processIdentity{
+		PID:        202,
+		CreateTime: 2002,
+	}
+
+	firstCache := &processStatusCache{
+		suspendedChecking: true,
+	}
+
+	secondCache := &processStatusCache{
+		respondingChecking: true,
+	}
+
+	secondCheckStarted := make(chan struct{})
+
+	m := &ProcessStatusMonitor{
+		statusCache: map[processIdentity]*processStatusCache{
+			firstIdentity:  firstCache,
+			secondIdentity: secondCache,
+		},
+		taskQueue: make(chan processStatusTask, 4),
+		stopCh:    make(chan struct{}),
+
+		getProcessCreateTimeFn: func(pid int32) (int64, error) {
+			switch pid {
+			case firstIdentity.PID:
+				return firstIdentity.CreateTime, nil
+			case secondIdentity.PID:
+				return secondIdentity.CreateTime, nil
+			default:
+				return 0, fmt.Errorf("未知 PID: %d", pid)
+			}
+		},
+
+		checkSuspendedStatusFn: func(pid int32) (*bool, error) {
+			panic("模拟第一个任务发生 panic")
+		},
+
+		checkRespondingStatusFn: func(pid int32) (*bool, error) {
+			close(secondCheckStarted)
+
+			result := true
+			return &result, nil
+		},
+	}
+
+	m.workerWG.Add(1)
+	go m.worker()
+	defer m.Close()
+
+	// 按顺序提交两个任务。
+	m.taskQueue <- processStatusTask{
+		identity:       firstIdentity,
+		cache:          firstCache,
+		checkSuspended: true,
+	}
+
+	m.taskQueue <- processStatusTask{
+		identity:       secondIdentity,
+		cache:          secondCache,
+		checkSuspended: false,
+	}
+
+	// 第一个任务发生 panic 后，Worker 应继续执行第二个任务。
+	select {
+	case <-secondCheckStarted:
+	case <-time.After(time.Second):
+		t.Fatal("第一个任务发生 panic 后，Worker 没有继续执行第二个任务")
+	}
+
+	// 等待第二个任务完成缓存更新。
+	deadline := time.Now().Add(time.Second)
+
+	for {
+		m.mu.Lock()
+
+		responding := cloneBool(secondCache.isResponding)
+		respondingChecking := secondCache.respondingChecking
+
+		m.mu.Unlock()
+
+		if responding != nil && *responding {
+			if respondingChecking {
+				t.Fatal("第二个任务完成后，respondingChecking 应为 false")
+			}
+			break
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatal("Worker 没有成功完成第二个任务")
+		}
+
+		time.Sleep(time.Millisecond)
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if firstCache.suspendedChecking {
+		t.Fatal("第一个任务 panic 后，suspendedChecking 应为 false")
+	}
+
+	if secondCache.isResponding == nil || !*secondCache.isResponding {
+		t.Fatal("第二个任务的响应状态没有正确更新")
+	}
+}
+
+func TestProcessStatusMonitorWorkerPanicDoesNotClearReplacedCache(t *testing.T) {
+	identity := processIdentity{
+		PID:        101,
+		CreateTime: 1001,
+	}
+
+	oldCache := &processStatusCache{
+		suspendedChecking: true,
+	}
+
+	newCache := &processStatusCache{
+		suspendedChecking:  true,
+		respondingChecking: true,
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	secondCheckStarted := make(chan struct{})
+
+	var releaseOnce sync.Once
+	releaseCheck := func() {
+		releaseOnce.Do(func() {
+			close(release)
+		})
+	}
+
+	m := &ProcessStatusMonitor{
+		statusCache: map[processIdentity]*processStatusCache{
+			identity: oldCache,
+		},
+		taskQueue: make(chan processStatusTask, 4),
+		stopCh:    make(chan struct{}),
+
+		getProcessCreateTimeFn: func(pid int32) (int64, error) {
+			return identity.CreateTime, nil
+		},
+
+		checkSuspendedStatusFn: func(pid int32) (*bool, error) {
+			close(entered)
+			<-release
+
+			panic("模拟缓存替换期间发生 panic")
+		},
+
+		checkRespondingStatusFn: func(pid int32) (*bool, error) {
+			close(secondCheckStarted)
+
+			result := true
+			return &result, nil
+		},
+	}
+
+	m.workerWG.Add(1)
+	go m.worker()
+	defer m.Close()
+	defer releaseCheck()
+
+	// 提交旧缓存对应的任务。
+	m.taskQueue <- processStatusTask{
+		identity:       identity,
+		cache:          oldCache,
+		checkSuspended: true,
+	}
+
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("等待第一个检测任务启动超时")
+	}
+
+	// 在旧任务检测过程中替换缓存。
+	m.mu.Lock()
+	m.statusCache[identity] = newCache
+	m.mu.Unlock()
+
+	// 提交新缓存对应的第二个任务。
+	m.taskQueue <- processStatusTask{
+		identity:       identity,
+		cache:          newCache,
+		checkSuspended: false,
+	}
+
+	// 释放旧任务，使其发生 panic。
+	releaseCheck()
+
+	// 确认同一个 Worker 继续执行了新任务。
+	select {
+	case <-secondCheckStarted:
+	case <-time.After(time.Second):
+		t.Fatal("旧任务 panic 后，Worker 没有继续执行新任务")
+	}
+
+	// 等待新任务完成。
+	deadline := time.Now().Add(time.Second)
+
+	for {
+		m.mu.Lock()
+
+		responding := cloneBool(newCache.isResponding)
+		respondingChecking := newCache.respondingChecking
+
+		m.mu.Unlock()
+
+		if responding != nil && *responding {
+			if respondingChecking {
+				t.Fatal("新任务完成后，响应检测标志没有清除")
+			}
+			break
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatal("新任务没有成功更新缓存")
+		}
+
+		time.Sleep(time.Millisecond)
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.statusCache[identity] != newCache {
+		t.Fatal("旧任务 panic 不应该替换新缓存")
+	}
+
+	if !newCache.suspendedChecking {
+		t.Fatal("旧任务 panic 不应该清除新缓存的挂起检测标志")
+	}
+
+	if newCache.isSuspended != nil {
+		t.Fatal("旧任务 panic 不应该修改新缓存的挂起状态")
 	}
 }

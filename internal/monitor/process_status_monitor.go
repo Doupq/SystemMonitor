@@ -4,6 +4,8 @@ package monitor
 
 import (
 	"fmt"
+	"log"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -125,6 +127,7 @@ func (m *ProcessStatusMonitor) checkRespondingStatus(
 }
 
 // getOrCreateCache 获取进程状态缓存，不存在时创建。
+// 调用方必须已经持有 m.mu。
 func (m *ProcessStatusMonitor) getOrCreateCache(
 	identity processIdentity,
 ) *processStatusCache {
@@ -289,8 +292,8 @@ func (m *ProcessStatusMonitor) Update(
 	now := time.Now()
 
 	activeProcesses := make(map[processIdentity]struct{}, len(processInfos))
-
 	processCount := len(processInfos)
+
 	if processCount == 0 {
 		m.nextProcessIndex = 0
 		m.cleanupCache(activeProcesses)
@@ -313,7 +316,7 @@ func (m *ProcessStatusMonitor) Update(
 		// 更新挂起状态。
 		m.updateSuspendedStatus(identity, now)
 
-		// 更新 GUI 窗口响应状态。
+		// 更新 GUI 响应状态。
 		m.updateRespondingStatus(identity, now)
 
 		// 将缓存状态写入当前进程信息。
@@ -349,8 +352,48 @@ func (m *ProcessStatusMonitor) worker() {
 				return
 			}
 
-			m.executeTask(task)
+			// 每个任务单独建立 panic 恢复边界。
+			m.executeTaskSafely(task)
 		}
+	}
+}
+
+// executeTaskSafely 安全执行任务，防止单个任务的 panic 导致 Worker 退出。
+func (m *ProcessStatusMonitor) executeTaskSafely(task processStatusTask) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			// 恢复任务对应的检测标志。
+			m.clearTaskChecking(task)
+
+			// 记录 panic 原因和堆栈，便于定位问题。
+			log.Printf(
+				"ProcessStatusMonitor 检测任务发生 panic: PID=%d, checkSuspended=%t, panic=%v\n%s",
+				task.identity.PID,
+				task.checkSuspended,
+				recovered,
+				debug.Stack(),
+			)
+		}
+	}()
+
+	m.executeTask(task)
+}
+
+// clearTaskChecking 清除发生 panic 的任务对应的检测标志。
+// 只允许修改当前仍然有效的缓存实例。
+func (m *ProcessStatusMonitor) clearTaskChecking(task processStatusTask) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	cache := m.statusCache[task.identity]
+	if cache == nil || cache != task.cache {
+		return
+	}
+
+	if task.checkSuspended {
+		cache.suspendedChecking = false
+	} else {
+		cache.respondingChecking = false
 	}
 }
 
@@ -358,11 +401,13 @@ func (m *ProcessStatusMonitor) worker() {
 func (m *ProcessStatusMonitor) executeTask(task processStatusTask) {
 	// 确认任务对应的缓存实例仍然有效。
 	m.mu.Lock()
+
 	currentCache := m.statusCache[task.identity]
 	if currentCache == nil || currentCache != task.cache {
 		m.mu.Unlock()
 		return
 	}
+
 	m.mu.Unlock()
 
 	var (
@@ -374,6 +419,7 @@ func (m *ProcessStatusMonitor) executeTask(task processStatusTask) {
 	createTime, err := m.getProcessCreateTimeFn(task.identity.PID)
 	if err != nil || createTime != task.identity.CreateTime {
 		m.mu.Lock()
+
 		if cache := m.statusCache[task.identity]; cache != nil && cache == task.cache {
 			if task.checkSuspended {
 				cache.suspendedChecking = false
@@ -381,6 +427,7 @@ func (m *ProcessStatusMonitor) executeTask(task processStatusTask) {
 				cache.respondingChecking = false
 			}
 		}
+
 		m.mu.Unlock()
 		return
 	}
@@ -443,6 +490,6 @@ func (m *ProcessStatusMonitor) Close() {
 		m.mu.Unlock()
 	})
 
-	// 等待所有 worker 退出。
+	// 等待所有 Worker 退出。
 	m.workerWG.Wait()
 }
