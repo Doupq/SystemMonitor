@@ -352,6 +352,26 @@ func (m *ProcessStatusMonitor) worker() {
 				return
 			}
 
+			// 在锁保护下确认任务是否允许开始执行。
+			// Close 也会持有这把锁关闭 stopCh。
+			// 因此任务与关闭操作具有明确的先后顺序。
+			m.mu.Lock()
+
+			select {
+			case <-m.stopCh:
+				m.mu.Unlock()
+
+				// 关闭后取出的任务不再执行。
+				// 恢复该任务对应的 checking 标志。
+				m.clearTaskChecking(task)
+
+				return
+
+			default:
+				// 此处确认任务已经进入执行阶段。
+				m.mu.Unlock()
+			}
+
 			// 每个任务单独建立 panic 恢复边界。
 			m.executeTaskSafely(task)
 		}
@@ -379,7 +399,7 @@ func (m *ProcessStatusMonitor) executeTaskSafely(task processStatusTask) {
 	m.executeTask(task)
 }
 
-// clearTaskChecking 清除发生 panic 的任务对应的检测标志。
+// clearTaskChecking 清除发生异常的任务对应的检测标志。
 // 只允许修改当前仍然有效的缓存实例。
 func (m *ProcessStatusMonitor) clearTaskChecking(task processStatusTask) {
 	m.mu.Lock()

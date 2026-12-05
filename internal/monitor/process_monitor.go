@@ -12,9 +12,10 @@ import (
 	"github.com/shirou/gopsutil/v4/cpu"
 )
 
-// ProcessMonitor 负责采集进程信息并计算 CPU、内存使用率。
+// ProcessMonitor 负责采集进程信息并计算 CPU、内存和状态信息。
 type ProcessMonitor struct {
 	cpuCalculator *ProcessCPUCalculator
+	statusMonitor *ProcessStatusMonitor
 }
 
 // NewProcessMonitor 创建进程监控器。
@@ -32,10 +33,11 @@ func NewProcessMonitor() (*ProcessMonitor, error) {
 
 	return &ProcessMonitor{
 		cpuCalculator: calculator,
+		statusMonitor: NewProcessStatusMonitor(),
 	}, nil
 }
 
-// GetProcessInfo 获取进程信息，并计算 CPU 和内存使用率。
+// GetProcessInfo 获取进程信息，并计算 CPU、内存和状态信息。
 func (m *ProcessMonitor) GetProcessInfo() ([]model.ProcessInfo, error) {
 	// 获取进程基本信息。
 	processInfos, err := windows.GetProcessInfo()
@@ -93,5 +95,22 @@ func (m *ProcessMonitor) GetProcessInfo() ([]model.ProcessInfo, error) {
 	// 计算并更新所有进程的内存使用百分比。
 	UpdateProcessMemoryPercent(processInfos, *memoryInfo)
 
+	// 更新进程挂起状态和 GUI 响应状态。
+	if m.statusMonitor != nil {
+		m.statusMonitor.Update(processInfos)
+	}
+
 	return processInfos, nil
+}
+
+// Close 关闭进程监控器。
+//
+// Close 可以重复调用。
+// 返回时，进程状态监控器的所有 Worker 均已退出。
+func (m *ProcessMonitor) Close() {
+	if m == nil || m.statusMonitor == nil {
+		return
+	}
+
+	m.statusMonitor.Close()
 }

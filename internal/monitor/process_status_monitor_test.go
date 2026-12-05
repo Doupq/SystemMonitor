@@ -322,6 +322,162 @@ func TestProcessStatusMonitorCloseWaitsForWorkers(t *testing.T) {
 	m.Close()
 }
 
+func TestProcessStatusMonitorCloseWaitsForRunningTask(t *testing.T) {
+	identity := processIdentity{
+		PID:        101,
+		CreateTime: 1001,
+	}
+
+	cache := &processStatusCache{
+		suspendedChecking: true,
+	}
+
+	taskStarted := make(chan struct{})
+	releaseTask := make(chan struct{})
+	closeDone := make(chan struct{})
+
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			close(releaseTask)
+		})
+	}
+	defer release()
+
+	result := true
+
+	m := &ProcessStatusMonitor{
+		statusCache: map[processIdentity]*processStatusCache{
+			identity: cache,
+		},
+		taskQueue: make(chan processStatusTask, 4),
+		stopCh:    make(chan struct{}),
+
+		getProcessCreateTimeFn: func(pid int32) (int64, error) {
+			return identity.CreateTime, nil
+		},
+
+		checkSuspendedStatusFn: func(pid int32) (*bool, error) {
+			close(taskStarted)
+			<-releaseTask
+			return &result, nil
+		},
+	}
+
+	m.workerWG.Add(1)
+	go m.worker()
+
+	m.taskQueue <- processStatusTask{
+		identity:       identity,
+		cache:          cache,
+		checkSuspended: true,
+	}
+
+	select {
+	case <-taskStarted:
+	case <-time.After(time.Second):
+		t.Fatal("等待检测任务启动超时")
+	}
+
+	go func() {
+		m.Close()
+		close(closeDone)
+	}()
+
+	select {
+	case <-closeDone:
+		t.Fatal("检测任务仍在执行时，Close 不应该提前返回")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	release()
+
+	select {
+	case <-closeDone:
+	case <-time.After(time.Second):
+		t.Fatal("检测任务完成后，Close 未能正常返回")
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if cache.suspendedChecking {
+		t.Fatal("任务完成后，suspendedChecking 应为 false")
+	}
+
+	if cache.isSuspended == nil || !*cache.isSuspended {
+		t.Fatal("任务完成后，挂起状态没有正确更新")
+	}
+}
+
+func TestProcessStatusMonitorWorkerDoesNotExecuteTaskAfterClose(t *testing.T) {
+	identity := processIdentity{
+		PID:        101,
+		CreateTime: 1001,
+	}
+
+	cache := &processStatusCache{
+		suspendedChecking: true,
+	}
+
+	taskExecuted := make(chan struct{})
+
+	m := &ProcessStatusMonitor{
+		statusCache: map[processIdentity]*processStatusCache{
+			identity: cache,
+		},
+		taskQueue: make(chan processStatusTask, 4),
+		stopCh:    make(chan struct{}),
+
+		getProcessCreateTimeFn: func(pid int32) (int64, error) {
+			return identity.CreateTime, nil
+		},
+
+		checkSuspendedStatusFn: func(pid int32) (*bool, error) {
+			close(taskExecuted)
+
+			result := true
+			return &result, nil
+		},
+	}
+
+	workerExited := make(chan struct{})
+
+	m.workerWG.Add(1)
+	go func() {
+		m.worker()
+		close(workerExited)
+	}()
+
+	m.Close()
+
+	select {
+	case <-workerExited:
+	case <-time.After(time.Second):
+		t.Fatal("Close 返回后，Worker 应该已经退出")
+	}
+
+	// Worker 已退出，此时再提交任务不应该触发检测函数。
+	m.taskQueue <- processStatusTask{
+		identity:       identity,
+		cache:          cache,
+		checkSuspended: true,
+	}
+
+	select {
+	case <-taskExecuted:
+		t.Fatal("Close 返回后，不应该再执行新的检测任务")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if !cache.suspendedChecking {
+		t.Fatal("未执行的任务不应该修改其检测标志")
+	}
+}
+
 func TestProcessStatusMonitorExecuteTaskIgnoresStaleCache(t *testing.T) {
 	identity := processIdentity{
 		PID:        101,
