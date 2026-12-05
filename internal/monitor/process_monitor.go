@@ -4,6 +4,7 @@ package monitor
 
 import (
 	"fmt"
+	"sync"
 	"time"
 
 	"changeme/internal/model"
@@ -14,7 +15,15 @@ import (
 
 // ProcessMonitor 负责采集进程信息并计算 CPU、内存和状态信息。
 type ProcessMonitor struct {
+	mu sync.RWMutex
+
+	// 监控器是否已经关闭。
+	closed bool
+
+	// 进程 CPU 使用率计算器。
 	cpuCalculator *ProcessCPUCalculator
+
+	// 进程状态监控器。
 	statusMonitor *ProcessStatusMonitor
 }
 
@@ -39,6 +48,19 @@ func NewProcessMonitor() (*ProcessMonitor, error) {
 
 // GetProcessInfo 获取进程信息，并计算 CPU、内存和状态信息。
 func (m *ProcessMonitor) GetProcessInfo() ([]model.ProcessInfo, error) {
+	if m == nil {
+		return nil, fmt.Errorf("进程监控器未初始化")
+	}
+
+	// 采集期间持有读锁，防止 Close 与采集操作发生生命周期竞态。
+	// 多个采集请求可以同时执行。
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	if m.closed {
+		return nil, fmt.Errorf("进程监控器已经关闭")
+	}
+
 	// 获取进程基本信息。
 	processInfos, err := windows.GetProcessInfo()
 	if err != nil {
@@ -70,6 +92,7 @@ func (m *ProcessMonitor) GetProcessInfo() ([]model.ProcessInfo, error) {
 			pid:        result.PID,
 			createTime: result.CreateTime,
 		}
+
 		cpuUsageMap[key] = result.CPUPercent
 	}
 
@@ -79,6 +102,7 @@ func (m *ProcessMonitor) GetProcessInfo() ([]model.ProcessInfo, error) {
 			pid:        processInfos[i].PID,
 			createTime: processInfos[i].CreateTime,
 		}
+
 		processInfos[i].CPUPercent = cpuUsageMap[key]
 	}
 
@@ -106,11 +130,29 @@ func (m *ProcessMonitor) GetProcessInfo() ([]model.ProcessInfo, error) {
 // Close 关闭进程监控器。
 //
 // Close 可以重复调用。
-// 返回时，进程状态监控器的所有 Worker 均已退出。
+// Close 返回时：
+// 1. 正在执行的进程采集已经结束。
+// 2. 不会再有新的采集操作开始。
+// 3. 所有进程状态监控 Worker 均已退出。
 func (m *ProcessMonitor) Close() {
-	if m == nil || m.statusMonitor == nil {
+	if m == nil {
 		return
 	}
 
-	m.statusMonitor.Close()
+	// 获取写锁，等待所有正在执行的 GetProcessInfo 完成。
+	// 同时阻止新的 GetProcessInfo 开始。
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.closed {
+		return
+	}
+
+	// 标记监控器已经关闭。
+	m.closed = true
+
+	// 关闭进程状态监控器并等待 Worker 退出。
+	if m.statusMonitor != nil {
+		m.statusMonitor.Close()
+	}
 }

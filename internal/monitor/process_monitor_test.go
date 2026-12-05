@@ -3,6 +3,7 @@
 package monitor
 
 import (
+	"sync"
 	"testing"
 	"time"
 )
@@ -13,6 +14,7 @@ func TestProcessMonitor(t *testing.T) {
 	if err != nil {
 		t.Fatalf("创建进程监控器失败: %v", err)
 	}
+	defer monitor.Close()
 
 	// 第一次采样。
 	firstResults, err := monitor.GetProcessInfo()
@@ -84,5 +86,175 @@ func TestProcessMonitor(t *testing.T) {
 			float64(process.MemoryBytes)/(1024*1024),
 			process.MemoryPercent,
 		)
+	}
+}
+
+// TestProcessMonitorCloseIdempotent 验证重复关闭的安全性。
+func TestProcessMonitorCloseIdempotent(t *testing.T) {
+	monitor, err := NewProcessMonitor()
+	if err != nil {
+		t.Fatalf("创建进程监控器失败: %v", err)
+	}
+
+	monitor.Close()
+	monitor.Close()
+	monitor.Close()
+
+	monitor.mu.RLock()
+	closed := monitor.closed
+	monitor.mu.RUnlock()
+
+	if !closed {
+		t.Fatal("Close 执行后，closed 应为 true")
+	}
+}
+
+// TestProcessMonitorGetProcessInfoAfterClose 验证关闭后拒绝采集。
+func TestProcessMonitorGetProcessInfoAfterClose(t *testing.T) {
+	monitor, err := NewProcessMonitor()
+	if err != nil {
+		t.Fatalf("创建进程监控器失败: %v", err)
+	}
+
+	monitor.Close()
+
+	_, err = monitor.GetProcessInfo()
+	if err == nil {
+		t.Fatal("监控器关闭后，GetProcessInfo 应返回错误")
+	}
+
+	const expectedError = "进程监控器已经关闭"
+
+	if err.Error() != expectedError {
+		t.Fatalf(
+			"关闭后的错误信息不正确：期望 %q，实际 %q",
+			expectedError,
+			err.Error(),
+		)
+	}
+}
+
+// TestProcessMonitorConcurrentGetAndClose 验证采集与关闭并发执行的安全性。
+func TestProcessMonitorConcurrentGetAndClose(t *testing.T) {
+	monitor, err := NewProcessMonitor()
+	if err != nil {
+		t.Fatalf("创建进程监控器失败: %v", err)
+	}
+
+	const workerCount = 8
+
+	start := make(chan struct{})
+	var workerWG sync.WaitGroup
+
+	workerWG.Add(workerCount)
+
+	for i := 0; i < workerCount; i++ {
+		go func(workerID int) {
+			defer workerWG.Done()
+
+			<-start
+
+			for j := 0; j < 5; j++ {
+				_, err := monitor.GetProcessInfo()
+				if err != nil {
+					// 关闭发生后，采集返回错误是预期行为。
+					return
+				}
+			}
+		}(i)
+	}
+
+	// 同时启动所有采集 Goroutine。
+	close(start)
+
+	// 与采集操作并发执行关闭。
+	closeDone := make(chan struct{})
+
+	go func() {
+		monitor.Close()
+		close(closeDone)
+	}()
+
+	select {
+	case <-closeDone:
+	case <-time.After(15 * time.Second):
+		t.Fatal("并发采集期间，Close 未能正常返回")
+	}
+
+	// 等待所有采集 Goroutine 退出。
+	workersDone := make(chan struct{})
+
+	go func() {
+		workerWG.Wait()
+		close(workersDone)
+	}()
+
+	select {
+	case <-workersDone:
+	case <-time.After(15 * time.Second):
+		t.Fatal("并发采集 Goroutine 未能正常退出")
+	}
+
+	// 验证关闭后不能继续采集。
+	_, err = monitor.GetProcessInfo()
+	if err == nil {
+		t.Fatal("关闭后不应该允许新的采集操作")
+	}
+
+	// 再次关闭，验证幂等性。
+	monitor.Close()
+}
+
+// TestProcessMonitorConcurrentClose 验证多个 Goroutine 同时关闭的安全性。
+func TestProcessMonitorConcurrentClose(t *testing.T) {
+	monitor, err := NewProcessMonitor()
+	if err != nil {
+		t.Fatalf("创建进程监控器失败: %v", err)
+	}
+
+	const closeCount = 10
+
+	start := make(chan struct{})
+	var closeWG sync.WaitGroup
+
+	closeWG.Add(closeCount)
+
+	for i := 0; i < closeCount; i++ {
+		go func() {
+			defer closeWG.Done()
+
+			<-start
+			monitor.Close()
+		}()
+	}
+
+	// 同时触发所有 Close 调用。
+	close(start)
+
+	done := make(chan struct{})
+
+	go func() {
+		closeWG.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("多个 Goroutine 并发调用 Close 时发生阻塞")
+	}
+
+	monitor.mu.RLock()
+	closed := monitor.closed
+	monitor.mu.RUnlock()
+
+	if !closed {
+		t.Fatal("并发关闭完成后，closed 应为 true")
+	}
+
+	// 验证关闭后的采集请求被拒绝。
+	_, err = monitor.GetProcessInfo()
+	if err == nil {
+		t.Fatal("关闭后不应该允许新的采集操作")
 	}
 }
