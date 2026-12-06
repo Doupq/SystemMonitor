@@ -8,7 +8,7 @@
 
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
-import { Call as $Call, CancellablePromise as $CancellablePromise } from "@wailsio/runtime";
+import { Call as $Call, CancellablePromise as $CancellablePromise, Create as $Create } from "@wailsio/runtime";
 
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
@@ -17,6 +17,12 @@ import * as model$0 from "./internal/model/models.js";
 /**
  * GetProcessInfo 获取当前系统的进程信息。
  */
-export function GetProcessInfo(): $CancellablePromise<model$0.ProcessInfo[] | null> {
-    return $Call.ByID(3565376781);
+export function GetProcessInfo(): $CancellablePromise<model$0.ProcessInfo[]> {
+    return $Call.ByID(3565376781).then(($result: any) => {
+        return $$createType1($result);
+    });
 }
+
+// Private type creation functions
+const $$createType0 = model$0.ProcessInfo.createFrom;
+const $$createType1 = $Create.Array($$createType0);
