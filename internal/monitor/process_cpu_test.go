@@ -220,3 +220,32 @@ func TestProcessCPUCalculatorEdgeCases(t *testing.T) {
 
 	t.Log("CPU 时间倒退、采样时间倒退和空列表测试通过")
 }
+
+
+// TestProcessCPUCalculatorIgnoresDuplicatePIDs verifies that one process is
+// represented only once in a sampling batch.
+func TestProcessCPUCalculatorIgnoresDuplicatePIDs(t *testing.T) {
+	calculator, err := NewProcessCPUCalculator(20)
+	if err != nil {
+		t.Fatalf("创建 CPU 计算器失败: %v", err)
+	}
+
+	start := time.Date(2026, 11, 21, 10, 0, 0, 0, time.UTC)
+
+	first := calculator.Update([]ProcessCPUSample{
+		{PID: 1000, CreateTime: 100, CPUTimeSeconds: 1},
+		{PID: 1000, CreateTime: 100, CPUTimeSeconds: 2},
+	}, start)
+
+	if len(first) != 1 {
+		t.Fatalf("重复 PID 应只保留一条结果，实际: %+v", first)
+	}
+
+	second := calculator.Update([]ProcessCPUSample{
+		{PID: 1000, CreateTime: 100, CPUTimeSeconds: 2},
+	}, start.Add(time.Second))
+
+	if len(second) != 1 || math.Abs(second[0].CPUPercent-5) > 0.0001 {
+		t.Fatalf("重复 PID 不应覆盖首次快照，期望 5%%，实际: %+v", second)
+	}
+}
