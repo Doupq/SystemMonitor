@@ -197,6 +197,16 @@ func TestProcessCPUCalculatorEdgeCases(t *testing.T) {
 		t.Fatalf("采样时间倒退处理错误: %+v", backward)
 	}
 
+	// 时间倒退的采样不能覆盖较新的快照；后续计算应从最后一次有效快照继续。
+	recovered := calculator.Update([]ProcessCPUSample{
+		{PID: 1000, CreateTime: 100, CPUTimeSeconds: 5},
+	}, start.Add(3*time.Second))
+
+	if len(recovered) != 1 ||
+		math.Abs(recovered[0].CPUPercent-10) > 0.0001 {
+		t.Fatalf("采样时间倒退后的连续计算错误，期望 10%%，实际: %+v", recovered)
+	}
+
 	// 空进程列表：应清理之前的快照。
 	empty := calculator.Update([]ProcessCPUSample{}, start.Add(3*time.Second))
 
@@ -209,4 +219,33 @@ func TestProcessCPUCalculatorEdgeCases(t *testing.T) {
 	}
 
 	t.Log("CPU 时间倒退、采样时间倒退和空列表测试通过")
+}
+
+
+// TestProcessCPUCalculatorIgnoresDuplicatePIDs verifies that one process is
+// represented only once in a sampling batch.
+func TestProcessCPUCalculatorIgnoresDuplicatePIDs(t *testing.T) {
+	calculator, err := NewProcessCPUCalculator(20)
+	if err != nil {
+		t.Fatalf("创建 CPU 计算器失败: %v", err)
+	}
+
+	start := time.Date(2026, 11, 21, 10, 0, 0, 0, time.UTC)
+
+	first := calculator.Update([]ProcessCPUSample{
+		{PID: 1000, CreateTime: 100, CPUTimeSeconds: 1},
+		{PID: 1000, CreateTime: 100, CPUTimeSeconds: 2},
+	}, start)
+
+	if len(first) != 1 {
+		t.Fatalf("重复 PID 应只保留一条结果，实际: %+v", first)
+	}
+
+	second := calculator.Update([]ProcessCPUSample{
+		{PID: 1000, CreateTime: 100, CPUTimeSeconds: 2},
+	}, start.Add(time.Second))
+
+	if len(second) != 1 || math.Abs(second[0].CPUPercent-5) > 0.0001 {
+		t.Fatalf("重复 PID 不应覆盖首次快照，期望 5%%，实际: %+v", second)
+	}
 }

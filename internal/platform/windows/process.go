@@ -45,6 +45,7 @@ func GetProcessInfo() ([]model.ProcessInfo, error) {
 
 		infos = append(infos, model.ProcessInfo{
 			PID:         p.Pid,
+			Status:      model.ProcessStatusUnknown,
 			Name:        name,
 			Executable:  executable,
 			Username:    username,

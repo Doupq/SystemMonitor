@@ -322,6 +322,17 @@ func (m *ProcessStatusMonitor) Update(
 		// 将缓存状态写入当前进程信息。
 		processInfo.IsSuspended, processInfo.IsResponding =
 			m.GetProcessStatus(identity.PID, identity.CreateTime)
+
+		// Windows 的进程状态检测以“是否整体挂起”为依据。
+		// gopsutil 的 Windows Status 接口当前不受支持，因此不推断 sleeping 等状态。
+		processInfo.Status = model.ProcessStatusUnknown
+		if processInfo.IsSuspended != nil {
+			if *processInfo.IsSuspended {
+				processInfo.Status = model.ProcessStatusSuspended
+			} else {
+				processInfo.Status = model.ProcessStatusRunning
+			}
+		}
 	}
 
 	// 下一轮从不同位置开始，避免固定顺序造成任务饥饿。

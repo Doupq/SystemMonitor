@@ -5,6 +5,8 @@ package windows
 import (
 	"testing"
 	"time"
+
+	"changeme/internal/model"
 )
 
 func TestGetProcessInfo(t *testing.T) {
@@ -38,6 +40,11 @@ func TestGetProcessInfo(t *testing.T) {
 		if info.CreateTime <= 0 {
 			t.Errorf("进程创建时间无效，PID: %d", info.PID)
 			continue
+		}
+
+		if info.Status != model.ProcessStatusUnknown {
+			t.Errorf("底层初始进程状态应为 unknown，PID: %d，实际: %q",
+				info.PID, info.Status)
 		}
 
 		// 创建时间应当是合理的 Unix 毫秒时间戳。

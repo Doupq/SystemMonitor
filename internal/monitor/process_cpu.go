@@ -93,6 +93,7 @@ func (c *ProcessCPUCalculator) Update(
 
 	results := make([]ProcessCPUResult, 0, len(samples))
 	currentSnapshots := make(map[int32]processCPUSnapshot, len(samples))
+	seenPIDs := make(map[int32]struct{}, len(samples))
 
 	for _, sample := range samples {
 		// 忽略无效进程数据。
@@ -104,6 +105,12 @@ func (c *ProcessCPUCalculator) Update(
 			continue
 		}
 
+		// 每个 PID 在一次完整采样中只应出现一次。
+		if _, exists := seenPIDs[sample.PID]; exists {
+			continue
+		}
+		seenPIDs[sample.PID] = struct{}{}
+
 		var cpuPercent float64
 
 		previous, exists := c.snapshots[sample.PID]
@@ -111,9 +118,21 @@ func (c *ProcessCPUCalculator) Update(
 		// 只有 PID 和创建时间都一致，才认为是同一个进程。
 		if exists && previous.createTime == sample.CreateTime {
 			elapsed := sampledAt.Sub(previous.sampledAt).Seconds()
-			cpuTimeDelta := sample.CPUTimeSeconds - previous.cpuTimeSeconds
 
-			if elapsed > 0 && cpuTimeDelta >= 0 {
+			// 并发采集可能导致较早完成的采样晚于较新采样进入计算器。
+			// 时间戳倒退时保留旧快照，避免下一轮计算重复累计 CPU 时间。
+			if elapsed <= 0 {
+				currentSnapshots[sample.PID] = previous
+				results = append(results, ProcessCPUResult{
+					PID:        sample.PID,
+					CreateTime: sample.CreateTime,
+					CPUPercent: 0,
+				})
+				continue
+			}
+
+			cpuTimeDelta := sample.CPUTimeSeconds - previous.cpuTimeSeconds
+			if cpuTimeDelta >= 0 {
 				cpuPercent = calculateProcessCPUPercent(
 					cpuTimeDelta,
 					elapsed,
@@ -122,7 +141,8 @@ func (c *ProcessCPUCalculator) Update(
 			}
 		}
 
-		// 保存本次快照，供下一次采样使用。
+		// 保存本次有效时间顺序的快照。
+		// CPU 累计时间回退时也更新基线，防止后续持续得到负增量。
 		currentSnapshots[sample.PID] = processCPUSnapshot{
 			createTime:     sample.CreateTime,
 			cpuTimeSeconds: sample.CPUTimeSeconds,
