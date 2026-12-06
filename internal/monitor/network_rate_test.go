@@ -44,6 +44,40 @@ func TestNetworkRateCounterResetRecovers(t *testing.T) {
 	}
 }
 
+func TestNetworkRateIndependentCounterReset(t *testing.T) {
+	calculator := NewNetworkRateCalculator()
+	start := time.Date(2026, time.December, 6, 10, 0, 0, 0, time.UTC)
+
+	calculator.updateAt([]model.NetworkInfo{{
+		InterfaceName: "WLAN",
+		BytesSent:     5000,
+		BytesRecv:     8000,
+	}}, start)
+
+	// 上传计数器回退时，下载方向仍应独立计算。
+	result := calculator.updateAt([]model.NetworkInfo{{
+		InterfaceName: "WLAN",
+		BytesSent:     100,
+		BytesRecv:     9000,
+	}}, start.Add(time.Second))
+	if result[0].SendRate != 0 {
+		t.Errorf("上传计数器回退时发送速度应为 0，实际: %.2f", result[0].SendRate)
+	}
+	if result[0].ReceiveRate != 1000 {
+		t.Errorf("上传计数器回退不应影响下载速度，期望 1000，实际: %.2f", result[0].ReceiveRate)
+	}
+
+	// 上传从新基线继续增长，下载方向也继续正常计算。
+	next := calculator.updateAt([]model.NetworkInfo{{
+		InterfaceName: "WLAN",
+		BytesSent:     300,
+		BytesRecv:     9500,
+	}}, start.Add(2*time.Second))
+	if next[0].SendRate != 200 || next[0].ReceiveRate != 500 {
+		t.Errorf("两个方向都应从各自新基线恢复计算，实际发送 %.2f、接收 %.2f", next[0].SendRate, next[0].ReceiveRate)
+	}
+}
+
 func TestNetworkRateTimestampRegressionKeepsNewerSnapshot(t *testing.T) {
 	calculator := NewNetworkRateCalculator()
 	start := time.Date(2026, time.December, 6, 10, 0, 0, 0, time.UTC)
