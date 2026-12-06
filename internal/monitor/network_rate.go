@@ -33,6 +33,17 @@ func (c *NetworkRateCalculator) Update(infos []model.NetworkInfo) []model.Networ
 	return c.updateAt(infos, time.Now())
 }
 
+// Reset 清空所有接口采样快照。
+func (c *NetworkRateCalculator) Reset() {
+	if c == nil {
+		return
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.snapshots = make(map[string]networkSnapshot)
+}
+
 // updateAt 使用指定采样时间更新速率，便于稳定测试时间边界。
 func (c *NetworkRateCalculator) updateAt(infos []model.NetworkInfo, sampledAt time.Time) []model.NetworkInfo {
 	if c == nil {
