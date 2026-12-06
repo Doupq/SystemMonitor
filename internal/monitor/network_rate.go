@@ -95,11 +95,15 @@ func (c *NetworkRateCalculator) updateAt(infos []model.NetworkInfo, sampledAt ti
 			continue
 		}
 
-		if current.BytesSent >= previous.bytesSent && current.BytesRecv >= previous.bytesRecv {
+		// 上传和下载计数器独立计算：一个方向回退不应影响另一个方向。
+		if current.BytesSent >= previous.bytesSent {
 			current.SendRate = float64(current.BytesSent-previous.bytesSent) / elapsed
+		}
+		if current.BytesRecv >= previous.bytesRecv {
 			current.ReceiveRate = float64(current.BytesRecv-previous.bytesRecv) / elapsed
 		}
-		// 即使计数器回退，也更新基线；下一次采样即可恢复正常计算。
+
+		// 即使任一计数器回退，也更新两个方向的基线；下一次采样即可恢复正常计算。
 		nextSnapshots[current.InterfaceName] = networkSnapshot{
 			bytesSent: current.BytesSent,
 			bytesRecv: current.BytesRecv,
