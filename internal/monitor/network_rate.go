@@ -1,6 +1,7 @@
 package monitor
 
 import (
+	"sync"
 	"time"
 
 	"changeme/internal/model"
@@ -15,6 +16,7 @@ type networkSnapshot struct {
 
 // NetworkRateCalculator 负责计算网络接口的实时传输速率。
 type NetworkRateCalculator struct {
+	mu        sync.Mutex
 	snapshots map[string]networkSnapshot
 }
 
@@ -28,33 +30,73 @@ func NewNetworkRateCalculator() *NetworkRateCalculator {
 // Update 根据本次和上次采样数据计算网络速率。
 // 第一次采样只保存数据，速率为 0。
 func (c *NetworkRateCalculator) Update(infos []model.NetworkInfo) []model.NetworkInfo {
-	now := time.Now()
+	return c.updateAt(infos, time.Now())
+}
 
-	for i := range infos {
-		info := &infos[i]
-
-		previous, exists := c.snapshots[info.InterfaceName]
-
-		if exists {
-			elapsed := now.Sub(previous.sampledAt).Seconds()
-
-			// 只有采样间隔有效且累计流量没有回退时才计算速率。
-			if elapsed > 0 &&
-				info.BytesSent >= previous.bytesSent &&
-				info.BytesRecv >= previous.bytesRecv {
-
-				info.SendRate = float64(info.BytesSent-previous.bytesSent) / elapsed
-				info.ReceiveRate = float64(info.BytesRecv-previous.bytesRecv) / elapsed
-			}
+// updateAt 使用指定采样时间更新速率，便于稳定测试时间边界。
+func (c *NetworkRateCalculator) updateAt(infos []model.NetworkInfo, sampledAt time.Time) []model.NetworkInfo {
+	if c == nil {
+		for i := range infos {
+			infos[i].SendRate = 0
+			infos[i].ReceiveRate = 0
 		}
-
-		// 更新当前接口的采样记录。
-		c.snapshots[info.InterfaceName] = networkSnapshot{
-			bytesSent: info.BytesSent,
-			bytesRecv: info.BytesRecv,
-			sampledAt: now,
-		}
+		return infos
 	}
 
-	return infos
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.snapshots == nil {
+		c.snapshots = make(map[string]networkSnapshot)
+	}
+
+	// 只保留本次实际出现的接口，避免接口被移除后快照永久累积。
+	nextSnapshots := make(map[string]networkSnapshot, len(infos))
+	seen := make(map[string]struct{}, len(infos))
+	result := make([]model.NetworkInfo, 0, len(infos))
+
+	for _, current := range infos {
+		// 同一批次同名接口只处理第一条，避免重复计算并覆盖快照。
+		if _, exists := seen[current.InterfaceName]; exists {
+			continue
+		}
+		seen[current.InterfaceName] = struct{}{}
+
+		current.SendRate = 0
+		current.ReceiveRate = 0
+
+		previous, exists := c.snapshots[current.InterfaceName]
+		if !exists {
+			nextSnapshots[current.InterfaceName] = networkSnapshot{
+				bytesSent: current.BytesSent,
+				bytesRecv: current.BytesRecv,
+				sampledAt: sampledAt,
+			}
+			result = append(result, current)
+			continue
+		}
+
+		elapsed := sampledAt.Sub(previous.sampledAt).Seconds()
+		if elapsed <= 0 {
+			// 时间戳倒退或相同：保留较新的快照，避免后续速率被错误放大。
+			nextSnapshots[current.InterfaceName] = previous
+			result = append(result, current)
+			continue
+		}
+
+		if current.BytesSent >= previous.bytesSent && current.BytesRecv >= previous.bytesRecv {
+			current.SendRate = float64(current.BytesSent-previous.bytesSent) / elapsed
+			current.ReceiveRate = float64(current.BytesRecv-previous.bytesRecv) / elapsed
+		}
+		// 即使计数器回退，也更新基线；下一次采样即可恢复正常计算。
+		nextSnapshots[current.InterfaceName] = networkSnapshot{
+			bytesSent: current.BytesSent,
+			bytesRecv: current.BytesRecv,
+			sampledAt: sampledAt,
+		}
+		result = append(result, current)
+	}
+
+	c.snapshots = nextSnapshots
+	return result
 }
