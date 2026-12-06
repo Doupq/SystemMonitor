@@ -23,6 +23,13 @@ func NewNetworkMonitor() *NetworkMonitor {
 
 // GetNetworkInfo 获取包含实时速率的网络接口信息。
 func (m *NetworkMonitor) GetNetworkInfo() ([]model.NetworkInfo, error) {
+	if m == nil {
+		return nil, fmt.Errorf("网络监控器未初始化")
+	}
+	if m.rateCalculator == nil {
+		return nil, fmt.Errorf("网络速率计算器未初始化")
+	}
+
 	// 获取当前网络接口的累计流量。
 	infos, err := windows.GetNetworkInfo()
 	if err != nil {
@@ -30,7 +37,5 @@ func (m *NetworkMonitor) GetNetworkInfo() ([]model.NetworkInfo, error) {
 	}
 
 	// 计算每个网络接口的实时发送和接收速度。
-	infos = m.rateCalculator.Update(infos)
-
-	return infos, nil
+	return m.rateCalculator.Update(infos), nil
 }
