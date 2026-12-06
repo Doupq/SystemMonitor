@@ -1,5 +1,12 @@
 package model
 
+// Process status values exposed to the frontend.
+const (
+	ProcessStatusUnknown   = "unknown"
+	ProcessStatusRunning   = "running"
+	ProcessStatusSuspended = "suspended"
+)
+
 // ProcessInfo 表示一个正在运行的系统进程。
 type ProcessInfo struct {
 	// PID 进程 ID。
@@ -11,7 +18,7 @@ type ProcessInfo struct {
 	// Executable 进程可执行文件路径。
 	Executable string `json:"executable"`
 
-	// Status 进程状态，例如 running、sleeping、zombie。
+	// Status 进程状态。Windows 当前区分 running（未整体挂起）、suspended 和 unknown。
 	Status string `json:"status"`
 
 	// Username 运行该进程的用户名称。
@@ -20,7 +27,7 @@ type ProcessInfo struct {
 	// CPUPercent 进程 CPU 使用率，范围和具体口径由采集层统一。
 	CPUPercent float64 `json:"cpuPercent"`
 
-	// MemoryBytes 进程占用的物理内存，单位：字节。
+	// MemoryBytes 进程工作集（RSS，即当前驻留的物理内存），单位：字节。
 	MemoryBytes uint64 `json:"memoryBytes"`
 
 	// MemoryPercent 进程内存使用率，范围 0～100。
