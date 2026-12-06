@@ -79,12 +79,6 @@ function formatPercent(value: number): string {
   return Number.isFinite(value) ? value.toFixed(1) + '%' : '—'
 }
 
-function formatProcessTime(value: number): string {
-  if (!value) return '—'
-  const date = new Date(value)
-  return Number.isNaN(date.getTime()) ? '—' : date.toLocaleString()
-}
-
 function statusLabel(status: string): string {
   if (status === 'running') return '运行中'
   if (status === 'suspended') return '已挂起'
