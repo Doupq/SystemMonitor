@@ -1042,3 +1042,48 @@ func TestProcessStatusMonitorWorkerPanicDoesNotClearReplacedCache(t *testing.T) 
 		t.Fatal("旧任务 panic 不应该修改新缓存的挂起状态")
 	}
 }
+
+
+// TestProcessStatusMonitorUpdateMapsSuspendedStateToStatus verifies that the
+// public process status follows the cached Windows suspension result.
+func TestProcessStatusMonitorUpdateMapsSuspendedStateToStatus(t *testing.T) {
+	suspended := true
+	notSuspended := false
+
+	processInfos := []model.ProcessInfo{
+		{PID: 101, CreateTime: 1001},
+		{PID: 202, CreateTime: 2002},
+		{PID: 303, CreateTime: 3003},
+	}
+
+	m := &ProcessStatusMonitor{
+		statusCache: map[processIdentity]*processStatusCache{
+			{PID: 101, CreateTime: 1001}: {isSuspended: &suspended},
+			{PID: 202, CreateTime: 2002}: {isSuspended: &notSuspended},
+			{PID: 303, CreateTime: 3003}: {},
+		},
+		taskQueue:          make(chan processStatusTask, 6),
+		stopCh:             make(chan struct{}),
+		suspendedInterval:  time.Hour,
+		respondingInterval: time.Hour,
+	}
+
+	m.Update(processInfos)
+
+	expected := []string{
+		model.ProcessStatusSuspended,
+		model.ProcessStatusRunning,
+		model.ProcessStatusUnknown,
+	}
+
+	for i, want := range expected {
+		if processInfos[i].Status != want {
+			t.Errorf(
+				"PID %d 状态映射错误：期望 %q，实际 %q",
+				processInfos[i].PID,
+				want,
+				processInfos[i].Status,
+			)
+		}
+	}
+}
