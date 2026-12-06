@@ -12,13 +12,11 @@ import (
 
 // GetNetworkInfo 获取 Windows 设备的网络接口信息。
 func GetNetworkInfo() ([]model.NetworkInfo, error) {
-	// 获取所有网络接口的累计流量统计。
 	stats, err := net.IOCounters(true)
 	if err != nil {
 		return nil, fmt.Errorf("获取网络接口统计信息失败: %w", err)
 	}
 
-	// 获取网络接口详细信息。
 	interfaces, err := net.Interfaces()
 	if err != nil {
 		return nil, fmt.Errorf("获取网络接口详细信息失败: %w", err)
@@ -27,18 +25,50 @@ func GetNetworkInfo() ([]model.NetworkInfo, error) {
 	return buildNetworkInfos(stats, interfaces), nil
 }
 
-// buildNetworkInfos 将累计流量统计与接口元数据按接口名称合并。
+// buildNetworkInfos 合并流量统计和接口元数据。
+// 以接口列表为基础，因此禁用或断开的接口即使没有流量计数也会返回。
 func buildNetworkInfos(stats []net.IOCountersStat, interfaces []net.InterfaceStat) []model.NetworkInfo {
-	interfaceMap := make(map[string]net.InterfaceStat, len(interfaces))
-	for _, iface := range interfaces {
-		interfaceMap[iface.Name] = iface
+	statsByName := make(map[string]net.IOCountersStat, len(stats))
+	for _, stat := range stats {
+		if _, exists := statsByName[stat.Name]; !exists {
+			statsByName[stat.Name] = stat
+		}
 	}
 
-	networkInfos := make([]model.NetworkInfo, 0, len(stats))
-	for _, stat := range stats {
-		iface, exists := interfaceMap[stat.Name]
+	networkInfos := make([]model.NetworkInfo, 0, len(stats)+len(interfaces))
+	seen := make(map[string]struct{}, len(stats)+len(interfaces))
 
-		info := model.NetworkInfo{
+	for _, iface := range interfaces {
+		if _, exists := seen[iface.Name]; exists {
+			continue
+		}
+		seen[iface.Name] = struct{}{}
+
+		stat := statsByName[iface.Name]
+		networkInfos = append(networkInfos, model.NetworkInfo{
+			InterfaceName:  iface.Name,
+			InterfaceIndex: iface.Index,
+			HardwareAddr:   iface.HardwareAddr,
+			MTU:             iface.MTU,
+			Flags:           append([]string(nil), iface.Flags...),
+			BytesSent:       stat.BytesSent,
+			BytesRecv:       stat.BytesRecv,
+			PacketsSent:     stat.PacketsSent,
+			PacketsRecv:     stat.PacketsRecv,
+			ErrorsIn:        stat.Errin,
+			ErrorsOut:       stat.Errout,
+			IsUp:            containsFlag(iface.Flags, "up"),
+		})
+	}
+
+	// 保留无法匹配到接口元数据的统计项，避免丢失平台提供的计数数据。
+	for _, stat := range stats {
+		if _, exists := seen[stat.Name]; exists {
+			continue
+		}
+		seen[stat.Name] = struct{}{}
+
+		networkInfos = append(networkInfos, model.NetworkInfo{
 			InterfaceName: stat.Name,
 			BytesSent:     stat.BytesSent,
 			BytesRecv:     stat.BytesRecv,
@@ -46,17 +76,7 @@ func buildNetworkInfos(stats []net.IOCountersStat, interfaces []net.InterfaceSta
 			PacketsRecv:   stat.PacketsRecv,
 			ErrorsIn:      stat.Errin,
 			ErrorsOut:     stat.Errout,
-		}
-
-		if exists {
-			info.InterfaceIndex = iface.Index
-			info.HardwareAddr = iface.HardwareAddr
-			info.MTU = iface.MTU
-			info.Flags = append([]string(nil), iface.Flags...)
-			info.IsUp = containsFlag(iface.Flags, "up")
-		}
-
-		networkInfos = append(networkInfos, info)
+		})
 	}
 
 	return networkInfos
@@ -69,6 +89,5 @@ func containsFlag(flags []string, target string) bool {
 			return true
 		}
 	}
-
 	return false
 }
