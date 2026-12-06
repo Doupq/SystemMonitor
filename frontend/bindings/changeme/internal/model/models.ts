@@ -60,3 +60,50 @@ export interface ProcessInfo {
      */
     "isResponding": boolean | null;
 }
+
+/**
+ * NetworkInfo 表示一个网络接口的流量和状态信息。
+ */
+export interface NetworkInfo {
+    /** 网络接口名称。 */
+    "interfaceName": string;
+
+    /** 网络接口索引。 */
+    "interfaceIndex": number;
+
+    /** 网络接口 MAC 地址。 */
+    "hardwareAddr": string;
+
+    /** 最大传输单元，单位：字节。 */
+    "mtu": number;
+
+    /** 网络接口标志。 */
+    "flags": string[] | null;
+
+    /** 累计发送流量，单位：字节。 */
+    "bytesSent": number;
+
+    /** 累计接收流量，单位：字节。 */
+    "bytesRecv": number;
+
+    /** 累计发送数据包数量。 */
+    "packetsSent": number;
+
+    /** 累计接收数据包数量。 */
+    "packetsRecv": number;
+
+    /** 接收错误的数据包数量。 */
+    "errorsIn": number;
+
+    /** 发送错误的数据包数量。 */
+    "errorsOut": number;
+
+    /** 当前发送速度，单位：字节/秒。 */
+    "sendRate": number;
+
+    /** 当前接收速度，单位：字节/秒。 */
+    "receiveRate": number;
+
+    /** 网络接口是否处于启用状态。 */
+    "isUp": boolean;
+}
