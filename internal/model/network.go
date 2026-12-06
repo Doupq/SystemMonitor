@@ -5,6 +5,18 @@ type NetworkInfo struct {
 	// InterfaceName 网络接口名称，例如 Ethernet、Wi-Fi、eth0。
 	InterfaceName string `json:"interfaceName"`
 
+	// InterfaceIndex 网络接口索引。
+	InterfaceIndex int `json:"interfaceIndex"`
+
+	// HardwareAddr 网络接口的 MAC 地址。
+	HardwareAddr string `json:"hardwareAddr"`
+
+	// MTU 网络接口的最大传输单元，单位：字节。
+	MTU int `json:"mtu"`
+
+	// Flags 网络接口标志，例如 up、broadcast、loopback。
+	Flags []string `json:"flags"`
+
 	// BytesSent 累计发送流量，单位：字节。
 	BytesSent uint64 `json:"bytesSent"`
 
