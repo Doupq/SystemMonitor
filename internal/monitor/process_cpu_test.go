@@ -197,6 +197,16 @@ func TestProcessCPUCalculatorEdgeCases(t *testing.T) {
 		t.Fatalf("采样时间倒退处理错误: %+v", backward)
 	}
 
+	// 时间倒退的采样不能覆盖较新的快照；后续计算应从最后一次有效快照继续。
+	recovered := calculator.Update([]ProcessCPUSample{
+		{PID: 1000, CreateTime: 100, CPUTimeSeconds: 5},
+	}, start.Add(3*time.Second))
+
+	if len(recovered) != 1 ||
+		math.Abs(recovered[0].CPUPercent-10) > 0.0001 {
+		t.Fatalf("采样时间倒退后的连续计算错误，期望 10%%，实际: %+v", recovered)
+	}
+
 	// 空进程列表：应清理之前的快照。
 	empty := calculator.Update([]ProcessCPUSample{}, start.Add(3*time.Second))
 
