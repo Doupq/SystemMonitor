@@ -60,7 +60,14 @@ var (
 
 // enumWindowsCallbackProc 处理 EnumWindows 枚举到的顶层窗口。
 func enumWindowsCallbackProc(hwnd uintptr, lParam uintptr) uintptr {
-	value, ok := windowEnumContexts.Load(lParam)
+	if lParam == 0 {
+		return 1
+	}
+
+	// EnumWindows 的 LPARAM 在 x/sys/windows 中定义为 unsafe.Pointer。
+	// 这里仅从指向 uintptr 的指针读取整数 token，不传递 Go 对象指针。
+	token := *(*uintptr)(unsafe.Pointer(lParam))
+	value, ok := windowEnumContexts.Load(token)
 	if !ok {
 		// 上下文不存在时继续枚举，避免意外终止整个枚举过程。
 		return 1
@@ -358,10 +365,11 @@ func GetProcessRespondingStatus(pid uint32) (*bool, error) {
 	// 枚举系统中的顶层窗口。所有调用共用同一个全局回调函数指针。
 	err := windows.EnumWindows(
 		enumWindowsCallbackPtr,
-		token,
+		unsafe.Pointer(&token),
 	)
 
-	// 确保回调使用的数据在枚举结束前保持有效。
+	// EnumWindows 同步执行回调；确保 token 和上下文数据在调用结束前有效。
+	runtime.KeepAlive(&token)
 	runtime.KeepAlive(&data)
 
 	if err != nil {
