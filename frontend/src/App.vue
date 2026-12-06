@@ -274,7 +274,7 @@ onUnmounted(() => {
         </div>
         <div v-if="processes.length > 0" class="panel-foot">
           <span>CPU 为采样计算值；内存为进程工作集（RSS）</span>
-          <span>进程创建时间字段：{{ formatProcessTime(processes[0]?.createTime ?? 0) }}</span>
+          <span>自动刷新间隔：2 秒</span>
         </div>
       </section>
     </template>
