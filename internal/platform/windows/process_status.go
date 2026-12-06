@@ -5,11 +5,12 @@ package windows
 import (
 	"errors"
 	"fmt"
+	"runtime"
+	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
-
-	"runtime"
 )
 
 var (
@@ -47,51 +48,87 @@ type windowEnumData struct {
 	detectionErr error
 }
 
-// enumWindowsCallback 处理枚举到的顶层窗口。
-func makeEnumWindowsCallback(data *windowEnumData) func(uintptr, uintptr) uintptr {
-	return func(hwnd uintptr, _ uintptr) uintptr {
-		window := windows.HWND(hwnd)
+var (
+	// windowEnumContexts 保存正在执行的窗口枚举上下文。
+	// LPARAM 只传递整数 token，不向 Windows 传递 Go 对象指针。
+	windowEnumContexts sync.Map
+	windowEnumToken    atomic.Uintptr
 
-		// 只检测可见窗口。
-		if !windows.IsWindowVisible(window) {
-			return 1
-		}
+	// EnumWindows 的回调函数指针只创建一次，避免持续消耗 Go callback slots。
+	enumWindowsCallbackPtr = windows.NewCallback(enumWindowsCallbackProc)
+)
 
-		// 获取窗口所属进程 PID。
-		var windowPID uint32
-		_, err := windows.GetWindowThreadProcessId(window, &windowPID)
-		if err != nil {
-			if data.detectionErr == nil {
-				data.detectionErr = fmt.Errorf(
-					"获取窗口进程 PID 失败: %w", err,
-				)
-			}
-			return 1
-		}
-
-		// 跳过不属于目标进程的窗口。
-		if windowPID != data.pid {
-			return 1
-		}
-
-		data.foundWindow = true
-
-		// 检测窗口是否响应。
-		responding, err := isWindowResponding(window)
-		if err != nil {
-			if data.detectionErr == nil {
-				data.detectionErr = fmt.Errorf(
-					"检测窗口响应状态失败: %w", err,
-				)
-			}
-			return 1
-		}
-
-		if responding {
-			data.responding = true
-		}
-
+// enumWindowsCallbackProc 处理 EnumWindows 枚举到的顶层窗口。
+func enumWindowsCallbackProc(hwnd uintptr, lParam uintptr) uintptr {
+	if lParam == 0 {
 		return 1
+	}
+
+	// EnumWindows 的 LPARAM 在 x/sys/windows 中定义为 unsafe.Pointer。
+	// 这里仅从指向 uintptr 的指针读取整数 token，不传递 Go 对象指针。
+	token := *(*uintptr)(unsafe.Pointer(lParam))
+	value, ok := windowEnumContexts.Load(token)
+	if !ok {
+		// 上下文不存在时继续枚举，避免意外终止整个枚举过程。
+		return 1
+	}
+
+	data, ok := value.(*windowEnumData)
+	if !ok || data == nil {
+		return 1
+	}
+
+	window := windows.HWND(hwnd)
+
+	// 只检测可见窗口。
+	if !windows.IsWindowVisible(window) {
+		return 1
+	}
+
+	// 获取窗口所属进程 PID。
+	var windowPID uint32
+	_, err := windows.GetWindowThreadProcessId(window, &windowPID)
+	if err != nil {
+		if data.detectionErr == nil {
+			data.detectionErr = fmt.Errorf(
+				"获取窗口进程 PID 失败: %w", err,
+			)
+		}
+		return 1
+	}
+
+	// 跳过不属于目标进程的窗口。
+	if windowPID != data.pid {
+		return 1
+	}
+
+	data.foundWindow = true
+
+	// 检测窗口是否响应。
+	responding, err := isWindowResponding(window)
+	if err != nil {
+		if data.detectionErr == nil {
+			data.detectionErr = fmt.Errorf(
+				"检测窗口响应状态失败: %w", err,
+			)
+		}
+		return 1
+	}
+
+	if responding {
+		data.responding = true
+	}
+
+	return 1
+}
+
+// nextWindowEnumToken 生成非零且唯一的窗口枚举上下文 token。
+func nextWindowEnumToken() uintptr {
+	for {
+		token := windowEnumToken.Add(1)
+		if token != 0 {
+			return token
+		}
 	}
 }
 
@@ -319,15 +356,20 @@ func GetProcessRespondingStatus(pid uint32) (*bool, error) {
 		pid: pid,
 	}
 
-	// 枚举系统中的顶层窗口。
-	callback := makeEnumWindowsCallback(&data)
+	// 为本次枚举注册独立上下文。LPARAM 传递整数 token，
+	// 避免将包含 Go 指针的 windowEnumData 直接传入 Windows。
+	token := nextWindowEnumToken()
+	windowEnumContexts.Store(token, &data)
+	defer windowEnumContexts.Delete(token)
 
+	// 枚举系统中的顶层窗口。所有调用共用同一个全局回调函数指针。
 	err := windows.EnumWindows(
-		windows.NewCallback(callback),
-		nil,
+		enumWindowsCallbackPtr,
+		unsafe.Pointer(&token),
 	)
 
-	// 确保回调使用的数据在枚举结束前保持有效。
+	// EnumWindows 同步执行回调；确保 token 和上下文数据在调用结束前有效。
+	runtime.KeepAlive(&token)
 	runtime.KeepAlive(&data)
 
 	if err != nil {

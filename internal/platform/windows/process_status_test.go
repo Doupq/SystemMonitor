@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -632,4 +633,63 @@ func TestGetProcessRespondingStatusGUIBlocked(t *testing.T) {
 	}
 
 	t.Fatal("GUI 窗口已经阻塞，但未能检测到响应异常")
+}
+
+
+// TestGetProcessRespondingStatusRepeatedCalls 验证重复枚举不会持续创建 Windows 回调。
+func TestGetProcessRespondingStatusRepeatedCalls(t *testing.T) {
+	cmd := startTestProcess(t)
+	pid := uint32(cmd.Process.Pid)
+
+	// Windows Go callback slots 数量有限。调用次数超过常见上限，
+	// 可覆盖此前每次调用 NewCallback 最终耗尽回调资源的问题。
+	for i := 0; i < 1200; i++ {
+		result, err := GetProcessRespondingStatus(pid)
+		if err != nil {
+			t.Fatalf("第 %d 次检测失败: %v", i+1, err)
+		}
+		if result != nil {
+			t.Fatalf("无可见窗口的测试进程在第 %d 次检测时应返回 nil", i+1)
+		}
+	}
+}
+
+// TestGetProcessRespondingStatusConcurrent 验证并发枚举使用各自独立的上下文。
+func TestGetProcessRespondingStatusConcurrent(t *testing.T) {
+	cmd := startTestProcess(t)
+	pid := uint32(cmd.Process.Pid)
+
+	const (
+		workerCount = 32
+		callsPerWorker = 10
+	)
+
+	var wg sync.WaitGroup
+	errs := make(chan error, workerCount*callsPerWorker)
+
+	for worker := 0; worker < workerCount; worker++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+
+			for i := 0; i < callsPerWorker; i++ {
+				result, err := GetProcessRespondingStatus(pid)
+				if err != nil {
+					errs <- fmt.Errorf("窗口响应检测失败: %w", err)
+					return
+				}
+				if result != nil {
+					errs <- fmt.Errorf("无可见窗口的测试进程应返回 nil")
+					return
+				}
+			}
+		}()
+	}
+
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		t.Error(err)
+	}
 }
