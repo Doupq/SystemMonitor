@@ -1,59 +1,120 @@
-# Welcome to Your New Wails3 Project!
+# SystemMonitor
 
-Congratulations on generating your Wails3 application! This README will guide you through the next steps to get your project up and running.
+SystemMonitor 是一个基于 **Go + Wails v3 + Vue 3 + TypeScript** 的桌面系统监控项目。当前以 Windows 为首要开发和运行平台，后端负责系统信息采集与计算，前端通过 Wails 绑定调用 Go 服务。
 
-## Getting Started
+> 当前已接入网络监控服务；进程监控后端正在完善中，进程监控前端尚未接入。非 Windows 平台目前提供明确的暂不支持实现，不代表已具备跨平台采集能力。
 
-1. Navigate to your project directory in the terminal.
+## 当前功能
 
-2. To run your application in development mode, use the following command:
+### 已接入前端
+- 网络接口列表与接口启用状态。
+- 所有接口的实时上传、下载速率汇总。
+- 单个接口的实时上传/下载速率和累计流量。
+- 接口索引、MAC 地址、MTU、接口 Flags。
+- 页面每 1.5 秒自动刷新，并支持手动刷新和错误提示。
 
-   ```
-   wails3 dev
-   ```
+### 已有后端能力
+- 网络接口元数据与流量计数采集。
+- 网络速率计算，上传与下载计数器独立处理回退。
+- 网络监控器生命周期管理及关闭时的快照清理。
+- Windows 进程基本信息、CPU 时间采样、CPU 使用率计算、内存占比计算。
+- Windows 进程挂起状态和 GUI 窗口响应状态的异步检测与缓存。
+- ProcessService 和 NetworkService 的 Wails 服务封装。
 
-   This will start your application and enable hot-reloading for both frontend and backend changes.
+### 尚未完成
+- 进程监控前端页面及交互。
+- 系统整体 CPU、内存、磁盘等资源监控的完整采集、服务和前端展示链路。
+- 进程搜索、排序、筛选及详情等前端功能。
+- macOS、Linux 等平台的原生采集实现。
 
-3. To build your application for production, use:
+## 技术栈
 
-   ```
-   wails3 build
-   ```
+| 层级 | 技术 |
+|---|---|
+| 桌面应用 | Wails v3.1.0 |
+| 后端 | Go 1.26.0 |
+| 系统信息 | gopsutil/v4、Windows API、x/sys/windows |
+| 前端 | Vue 3、TypeScript、Vite |
+| 运行时绑定 | Wails v3 TypeScript bindings |
 
-   This will create a production-ready executable in the `build` directory.
+## 环境要求
 
-## Exploring Wails3 Features
+- Windows 10/11（当前主要开发和验证环境）
+- Go 1.26.0
+- Node.js 与 npm
+- Wails v3 CLI（与项目使用的 Wails v3 版本匹配）
+- Microsoft Edge WebView2 Runtime
 
-Now that you have your project set up, it's time to explore the features that Wails3 offers:
+详细安装步骤见 [开发环境与运行指南](docs/DEVELOPMENT.md)。
 
-1. **Check out the examples**: The best way to learn is by example. Visit the `examples` directory in the `v3/examples` directory to see various sample applications.
+## 快速开始
 
-2. **Run an example**: To run any of the examples, navigate to the example's directory and use:
+在项目根目录执行：
 
-   ```
-   go run .
-   ```
+```powershell
+# 安装 Go 依赖
+go mod download
 
-   Note: Some examples may be under development during the alpha phase.
+# 安装前端依赖
+Set-Location .\frontend
+npm install
+npm run build
+Set-Location ..
 
-3. **Explore the documentation**: Visit the [Wails3 documentation](https://v3.wails.io/) for in-depth guides and API references.
+# 启动 Wails 开发模式
+wails3 dev
+```
 
-4. **Join the community**: Have questions or want to share your progress? Join the [Wails Discord](https://discord.gg/JDdSxwjhGf) or visit the [Wails discussions on GitHub](https://github.com/wailsapp/wails/discussions).
+开发模式会使用 Wails 配置启动桌面应用。前端依赖安装和构建命令必须在 `frontend` 目录执行。
 
-## Project Structure
+## 常用验证命令
 
-Take a moment to familiarize yourself with your project structure:
+在项目根目录执行：
 
-- `frontend/`: Contains your frontend code (HTML, CSS, JavaScript/TypeScript)
-- `main.go`: The entry point of your Go backend
-- `app.go`: Define your application structure and methods here
-- `wails.json`: Configuration file for your Wails project
+```powershell
+go test -count=1 ./...
+go build .
+go build ./internal/...
+```
 
-## Next Steps
+前端构建：
 
-1. Modify the frontend in the `frontend/` directory to create your desired UI.
-2. Add backend functionality in `main.go`.
-3. Use `wails3 dev` to see your changes in real-time.
-4. When ready, build your application with `wails3 build`.
+```powershell
+Set-Location .\frontend
+npm run build
+Set-Location ..
+```
 
-Happy coding with Wails3! If you encounter any issues or have questions, don't hesitate to consult the documentation or reach out to the Wails community.
+## 项目结构
+
+```text
+SystemMonitor/
+├─ main.go                         # Wails 应用入口、服务注册与窗口创建
+├─ processservice*.go              # 进程监控 Wails 服务及平台适配
+├─ networkservice*.go              # 网络监控 Wails 服务及平台适配
+├─ internal/
+│  ├─ model/                       # 前后端共享的数据模型
+│  ├─ monitor/                     # 监控编排、采样快照与计算逻辑
+│  └─ platform/windows/            # Windows 原生采集实现
+├─ frontend/
+│  ├─ src/                         # Vue 页面
+│  └─ bindings/                    # Wails 生成的 TypeScript 绑定
+└─ docs/
+   ├─ PROJECT_PLAN.md              # 项目规划与进度
+   ├─ DEVELOPMENT.md               # 开发环境与运行指南
+   └─ ARCHITECTURE.md              # 架构与数据流
+```
+
+## 文档
+
+- [项目规划与开发进度](docs/PROJECT_PLAN.md)
+- [开发环境与运行指南](docs/DEVELOPMENT.md)
+- [架构与数据流](docs/ARCHITECTURE.md)
+
+## 开发约定
+
+- 当前以 Windows 为主平台；其他平台的 stub 只用于保持接口和构建兼容。
+- 修改 Go 文件后运行 gofmt，并执行相关测试。
+- 修改 Go 服务方法或模型后，按需重新生成前端绑定：`wails3 generate bindings -ts`。
+- 绑定文件属于生成产物，避免手工修改。
+- 不要将 `frontend/node_modules`、`frontend/dist` 或构建生成的 `.exe` 提交到仓库。
