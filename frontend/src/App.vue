@@ -230,8 +230,8 @@ onUnmounted(() => {
           <table class="process-table">
             <thead>
               <tr>
-                <th>进程</th>
-                <th>PID</th>
+                <th><button class="sort-button" type="button" @click="setProcessSort('name')">进程名称 {{ processSort === 'name' ? (processSortDescending ? '↓' : '↑') : '↕' }}</button></th>
+                <th><button class="sort-button" type="button" @click="setProcessSort('pid')">PID {{ processSort === 'pid' ? (processSortDescending ? '↓' : '↑') : '↕' }}</button></th>
                 <th><button class="sort-button" type="button" @click="setProcessSort('cpu')">CPU 使用率 {{ processSort === 'cpu' ? (processSortDescending ? '↓' : '↑') : '↕' }}</button></th>
                 <th><button class="sort-button" type="button" @click="setProcessSort('memory')">内存占用 {{ processSort === 'memory' ? (processSortDescending ? '↓' : '↑') : '↕' }}</button></th>
                 <th>内存比例</th>
