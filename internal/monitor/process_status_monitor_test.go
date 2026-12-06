@@ -1043,7 +1043,6 @@ func TestProcessStatusMonitorWorkerPanicDoesNotClearReplacedCache(t *testing.T) 
 	}
 }
 
-
 // TestProcessStatusMonitorUpdateMapsSuspendedStateToStatus verifies that the
 // public process status follows the cached Windows suspension result.
 func TestProcessStatusMonitorUpdateMapsSuspendedStateToStatus(t *testing.T) {
